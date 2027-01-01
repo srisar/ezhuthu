@@ -116,7 +116,10 @@ Right-click the tray icon and choose **Settings...** (launching Ezhuthu again wh
 <table>
   <tr>
     <td width="50%"><img src="docs/images/settings-general.png" alt="Settings, General tab: Typing (suggestions per word, insert text by), Learning (remember picks, complete words), Appearance (popup theme) and Startup, each section with an icon and a help line under each setting"></td>
-    <td width="50%"><img src="docs/images/settings-history.png" alt="Settings, History tab: a searchable list of typed words with the Tamil word, times used and when last used, and Open file, Remove and Remove all buttons"></td>
+    <td width="50%"><img src="docs/images/settings-shortcuts.png" alt="Settings, Shortcuts tab: Tamil mode (four preset shortcuts or a custom one, and remembering the mode for each app), Convert selection (its shortcut) and Correcting a word (Backspace right after a word opens it again)"></td>
+  </tr>
+  <tr>
+    <td colspan="2" align="center"><img src="docs/images/settings-history.png" width="50%" alt="Settings, History tab: a searchable list of typed words with the Tamil word, times used and when last used, and Open file, Remove and Remove all buttons"></td>
   </tr>
 </table>
 
