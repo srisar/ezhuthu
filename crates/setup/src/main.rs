@@ -128,8 +128,14 @@ fn run(opts: &Options) -> Result<()> {
     let bytes = match replace_files(&dir) {
         Ok(bytes) => bytes,
         Err(e) => {
-            // Go back to the copy that was running.
-            if let Some(old) = existing.filter(|_| was_running) {
+            // Go back to the copy that was running, but never start anything
+            // from a folder that fails the security checks.
+            let safe = |old: &PathBuf| {
+                install::secure_dir(old)
+                    .and_then(|()| install::check_install_dir(old))
+                    .is_ok()
+            };
+            if let Some(old) = existing.filter(|old| was_running && safe(old)) {
                 let _ = std::process::Command::new(old.join(install::EXE_NAME))
                     .current_dir(&old)
                     .spawn();
