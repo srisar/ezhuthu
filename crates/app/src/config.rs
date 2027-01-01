@@ -99,6 +99,15 @@ impl Config {
         Self::parse(&text).with_context(|| format!("in {}", path.display()))
     }
 
+    /// Keeps a copy of a settings file that can't be read, as
+    /// `config.toml.bad` next to it, since saving settings replaces it.
+    /// Returns the copy's path.
+    pub fn keep_unreadable(path: &Path) -> Result<PathBuf> {
+        let copy = path.with_extension("toml.bad");
+        std::fs::copy(path, &copy).with_context(|| format!("copying {}", path.display()))?;
+        Ok(copy)
+    }
+
     pub fn parse(text: &str) -> Result<Self> {
         let config: Config = toml::from_str(text)?;
         anyhow::ensure!((1..=16).contains(&config.beam), "beam must be 1..=16");
@@ -217,6 +226,21 @@ mod tests {
         assert!(Config::parse("hotkye = \"Ctrl+T\"").is_err());
         assert!(Config::parse("insert_mode = \"paste\"").is_err());
         assert!(Config::parse("beam = 0").is_err());
+    }
+
+    #[test]
+    fn an_unreadable_file_is_kept_before_it_is_replaced() {
+        let dir = std::env::temp_dir().join(format!("ezhuthu-bad-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let text = "hotkye = \"Ctrl+Alt+Z\"\n";
+        std::fs::write(&path, text).unwrap();
+        assert!(Config::load_or_create(&path).is_err());
+        let copy = Config::keep_unreadable(&path).unwrap();
+        Config::default().save(&path).unwrap();
+        assert_eq!(copy, dir.join("config.toml.bad"));
+        assert_eq!(std::fs::read_to_string(&copy).unwrap(), text);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

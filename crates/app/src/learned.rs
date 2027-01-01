@@ -5,13 +5,29 @@
 //! the word. Only Tamil picks are kept; the file is one `key<TAB>word` line
 //! per word, written via a temporary file so it is never half-written.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result};
 
 /// Words remembered at most; picks for new words beyond this are not kept.
 const MAX_WORDS: usize = 50_000;
+
+/// An edit to the learned words: a key, and its new word (None: forget it).
+pub type Change = (String, Option<String>);
+
+/// The edits that turn `before` into `after` (both lists of (key, word)).
+pub fn changes(before: &[(String, String)], after: &[(String, String)]) -> Vec<Change> {
+    let old: HashMap<&str, &str> = before.iter().map(|(k, w)| (&**k, &**w)).collect();
+    let new: HashSet<&str> = after.iter().map(|(k, _)| &**k).collect();
+    let set = (after.iter())
+        .filter(|(k, w)| old.get(&**k) != Some(&&**w))
+        .map(|(k, w)| (k.clone(), Some(w.clone())));
+    let gone = (before.iter())
+        .filter(|(k, _)| !new.contains(&**k))
+        .map(|(k, _)| (k.clone(), None));
+    set.chain(gone).collect()
+}
 
 #[derive(Debug, Default)]
 pub struct Learned {
@@ -96,15 +112,24 @@ impl Learned {
         list
     }
 
-    /// Replaces every remembered word (the Settings list); invalid entries
-    /// are dropped.
-    pub fn set(&mut self, entries: &[(String, String)]) {
-        self.words = entries
-            .iter()
-            .filter(|(key, word)| valid(key, word))
-            .take(MAX_WORDS)
-            .cloned()
-            .collect();
+    /// Applies edits made in Settings, leaving every other word alone (picks
+    /// may have been learned while the window was open). Invalid words are
+    /// skipped. True if anything changed.
+    pub fn edit(&mut self, changes: &[Change]) -> bool {
+        let mut changed = false;
+        for (key, word) in changes {
+            match word {
+                None => changed |= self.words.remove(key).is_some(),
+                Some(word) => {
+                    let room = self.words.len() < MAX_WORDS || self.words.contains_key(key);
+                    if room && valid(key, word) && self.get(key) != Some(word) {
+                        self.words.insert(key.clone(), word.clone());
+                        changed = true;
+                    }
+                }
+            }
+        }
+        changed
     }
 
     fn to_tsv(&self) -> String {
@@ -203,17 +228,30 @@ mod tests {
     }
 
     #[test]
-    fn settings_list_round_trips_and_drops_bad_entries() {
-        let mut l = Learned::default();
+    fn settings_edits_keep_words_learned_meanwhile() {
         let pair = |k: &str, w: &str| (k.to_string(), w.to_string());
-        l.set(&[
+        let mut l = Learned::parse("amma\tஅம்மா\nkadal\tகடல்\nthamil\tதமில்\n");
+        // Settings opens, and its list is edited...
+        let before = l.entries();
+        let after = [
+            pair("amma", "ஆம்மா"),
+            pair("nanri", "நன்றி"),
             pair("thamil", "தமில்"),
-            pair("Bad", "தமில்"),
-            pair("kadal", "கடல்"),
-        ]);
-        assert_eq!(l.entries(), [pair("kadal", "கடல்"), pair("thamil", "தமில்")]);
-        l.set(&[]);
-        assert_eq!(l.len(), 0);
+        ];
+        // ...while typing goes on: one word is learned, one unlearned.
+        l.record("paal", "பாள்", Some("பால்"));
+        l.record("thamil", "தமிழ்", Some("தமிழ்"));
+        assert!(l.edit(&changes(&before, &after)));
+        assert_eq!(
+            l.entries(),
+            [
+                pair("amma", "ஆம்மா"),
+                pair("nanri", "நன்றி"),
+                pair("paal", "பாள்")
+            ]
+        );
+        assert!(!l.edit(&changes(&before, &before)), "OK without edits");
+        assert!(!l.edit(&[("Bad".into(), Some("தமில்".into()))]));
     }
 
     #[test]

@@ -4,10 +4,12 @@
 //! Every event we inject carries `MARK` in `dwExtraInfo`, so our keyboard
 //! hook recognises its own output and lets it through untouched.
 
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::thread::JoinHandle;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, HGLOBAL, HWND, LPARAM, WPARAM};
 use windows::Win32::Security::{GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
@@ -24,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
     KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, SendInput, VIRTUAL_KEY, VK_CONTROL,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetWindowThreadProcessId;
+use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW};
 use windows::core::{PCWSTR, w};
 
 use crate::config::InsertMode;
@@ -48,6 +50,100 @@ pub enum Out {
     /// Text pasted over the selection whatever the insert mode, keeping line
     /// breaks and tabs (convert selection's result).
     Paste(String),
+}
+
+/// How long the target gets to read a paste before the clipboard is put back.
+const PASTE_WAIT: Duration = Duration::from_millis(200);
+
+/// How many of `items` are pasted. Each paste waits (`PASTE_WAIT`), so a
+/// batch with any goes to the `Paster` thread.
+pub fn paste_count(items: &[Out], mode: InsertMode) -> usize {
+    (items.iter())
+        .filter(|item| match item {
+            Out::Text(_) => mode == InsertMode::Clipboard,
+            Out::Paste(_) => true,
+            Out::Key { .. } | Out::Copy => false,
+        })
+        .count()
+}
+
+/// What became of a batch: the events expected, those injected, and the
+/// first error, if any.
+pub struct Delivered {
+    pub expected: usize,
+    pub injected: usize,
+    pub result: Result<()>,
+}
+
+struct Job {
+    items: Vec<Out>,
+    mode: InsertMode,
+    expected: usize,
+}
+
+/// Delivers batches that paste, in order, on a thread of its own: pasting
+/// waits for the target, and the UI thread serves the keyboard hook, so
+/// waiting there would hold up typing in every app.
+pub struct Paster {
+    /// None once dropped, which ends the thread.
+    jobs: Option<Sender<Job>>,
+    pub done: Receiver<Delivered>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Paster {
+    /// Posts `msg` to `notify` after each batch.
+    pub fn start(notify: HWND, msg: u32) -> Self {
+        let (jobs, queue) = mpsc::channel::<Job>();
+        let (results, done) = mpsc::channel();
+        // HWND is a raw pointer (not Send); only its value is used.
+        let notify = notify.0 as isize;
+        let thread = std::thread::Builder::new()
+            .name("ezhuthu-paste".into())
+            .spawn(move || {
+                while let Ok(job) = queue.recv() {
+                    let (injected, result) = deliver(&job.items, job.mode);
+                    let _ = results.send(Delivered {
+                        expected: job.expected,
+                        injected,
+                        result,
+                    });
+                    // SAFETY: posting to a window of the UI thread; if it is
+                    // gone the call just fails.
+                    unsafe {
+                        let hwnd = HWND(notify as *mut _);
+                        let _ = PostMessageW(Some(hwnd), msg, WPARAM(0), LPARAM(0));
+                    }
+                }
+            })
+            .expect("spawning the paste thread");
+        Self {
+            jobs: Some(jobs),
+            done,
+            thread: Some(thread),
+        }
+    }
+
+    pub fn send(&self, items: Vec<Out>, mode: InsertMode, expected: usize) {
+        if let Some(jobs) = &self.jobs {
+            let _ = jobs.send(Job {
+                items,
+                mode,
+                expected,
+            });
+        }
+    }
+}
+
+impl Drop for Paster {
+    /// Waits for a paste under way, so quitting never leaves our temporary
+    /// text on the user's clipboard.
+    fn drop(&mut self) {
+        self.jobs = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
 }
 
 /// Sends `items` in order. Returns how many events were injected (each of
@@ -187,11 +283,16 @@ fn paste(text: &str, injected: &mut usize) -> Result<()> {
     let saved = Clipboard::open()?.save();
     let mut temp = vec![(CF_UNICODETEXT.0 as u32, utf16_bytes(text))];
     temp.extend(private_markers());
-    Clipboard::open()?.replace(&temp)?;
-    send(&ctrl_plus(b'V'), injected)?;
-    // Give the target time to read the clipboard before restoring it.
-    std::thread::sleep(Duration::from_millis(200));
-    Clipboard::open()?.replace(&saved)
+    let clipboard = Clipboard::open()?;
+    let mut result = clipboard.replace(&temp);
+    drop(clipboard);
+    if result.is_ok() {
+        result = send(&ctrl_plus(b'V'), injected);
+        std::thread::sleep(PASTE_WAIT);
+    }
+    // Put back what was there even if the paste failed.
+    let restored = Clipboard::open().and_then(|c| c.replace(&saved));
+    result.and(restored)
 }
 
 /// What was on the clipboard, kept to put back later.
@@ -390,6 +491,15 @@ fn process_elevated(process: HANDLE) -> Option<bool> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_batches_that_paste_leave_the_ui_thread() {
+        let typed = [Out::Text("அம்மா".into()), Out::Copy];
+        assert_eq!(paste_count(&typed, InsertMode::Unicode), 0);
+        assert_eq!(paste_count(&typed, InsertMode::Clipboard), 1);
+        let converted = [Out::Paste("அம்மா".into())];
+        assert_eq!(paste_count(&converted, InsertMode::Unicode), 1);
+    }
 
     #[test]
     fn counts_the_events_deliver_will_inject() {
