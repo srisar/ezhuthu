@@ -389,20 +389,18 @@ fn on_install(hwnd: HWND, updating: bool) {
     // permissions tightened and be shared with ezhuthu; suggest a subfolder.
     if !updating && has_foreign_files(&dir) {
         let sub = install::dir_in(&dir);
-        if sub != dir
-            && message(
-                hwnd,
-                &format!(
-                    "{} already contains other files.\n\nInstall Ezhuthu in its own folder, {}?",
-                    dir.display(),
-                    sub.display()
-                ),
-                MB_YESNO | MB_ICONQUESTION,
-            )
-        {
+        // Already Ezhuthu's own folder: the check below accepts what an
+        // interrupted install left, and names anything else.
+        if sub != dir {
+            let question = format!(
+                "{} already contains other files.\n\nInstall Ezhuthu in its own folder, {}?",
+                dir.display(),
+                sub.display()
+            );
+            if !message(hwnd, &question, MB_YESNO | MB_ICONQUESTION) {
+                return;
+            }
             dir = sub;
-        } else {
-            return;
         }
     }
     if let Err(e) = install::check_install_dir(&dir) {

@@ -103,4 +103,8 @@ fn uninstall() {
         Ok(()) => {}
         Err(e) => fail(&format!("Uninstall failed:\n\n{e:#}")),
     }
+    // Last, since this exe can only be deleted once we have exited.
+    if let Err(e) = ezhuthu_install::delete_exe_after_exit(&dir) {
+        fail(&format!("{e:#}"));
+    }
 }

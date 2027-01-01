@@ -532,20 +532,22 @@ pub fn installable_files() -> Vec<String> {
 }
 
 /// Removes ezhuthu for this user: stops it, deletes the Run value, uninstall
-/// entry, shortcut and the installed files. The running uninstaller
-/// (ezhuthu.exe itself) is deleted once this process has exited. User
-/// settings in %APPDATA% are kept.
+/// entry, shortcut and the installed files, all but the running uninstaller
+/// (ezhuthu.exe itself): call `delete_exe_after_exit` just before exiting.
+/// User settings in %APPDATA% are kept.
 pub fn uninstall(dir: &Path) -> Result<()> {
     if !close_running_app(Duration::from_secs(5)) {
         bail!("Ezhuthu is still running; quit it from the tray and try again");
     }
+    // Files first: if one can't be deleted, Settings > Apps still lists
+    // Ezhuthu and the uninstall can be tried again.
+    remove_files(dir)?;
     set_autostart(None)?;
     unregister_uninstall()?;
     if let Ok(lnk) = start_menu_shortcut() {
         let _ = std::fs::remove_file(lnk);
     }
-    remove_files(dir)?;
-    delete_exe_after_exit(dir)
+    Ok(())
 }
 
 const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x400;
@@ -599,8 +601,9 @@ fn remove_files(dir: &Path) -> Result<()> {
 }
 
 /// Deletes ezhuthu.exe (this running process) and then the folder, if empty,
-/// from a hidden `cmd` that first waits ~2 s for us to exit.
-fn delete_exe_after_exit(dir: &Path) -> Result<()> {
+/// from a hidden `cmd` that tries every second or so, for about a minute,
+/// until we have exited.
+pub fn delete_exe_after_exit(dir: &Path) -> Result<()> {
     use std::os::windows::process::CommandExt;
     const CREATE_NO_WINDOW: u32 = 0x0800_0000;
     let exe = dir.join(EXE_NAME);
@@ -611,7 +614,8 @@ fn delete_exe_after_exit(dir: &Path) -> Result<()> {
     }
     std::process::Command::new("cmd.exe")
         .raw_arg(format!(
-            "/d /c ping -n 3 127.0.0.1 >nul & del /f /q \"{exe_s}\" & rd \"{dir_s}\" 2>nul"
+            "/d /c (for /l %i in (1,1,60) do @if exist \"{exe_s}\" \
+             (ping -n 2 127.0.0.1 >nul & del /f /q \"{exe_s}\" 2>nul)) & rd \"{dir_s}\" 2>nul"
         ))
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
@@ -687,6 +691,31 @@ mod tests {
             "the exe is deleted after exit, not here"
         );
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The uninstaller's exe stays locked until it exits, which may take a
+    /// while (it shows a message first).
+    #[test]
+    fn deletes_the_exe_once_it_is_no_longer_in_use() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = std::env::temp_dir().join(format!("ezhuthu-del {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(EXE_NAME);
+        std::fs::write(&exe, b"x").unwrap();
+        let in_use = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&exe)
+            .unwrap();
+        delete_exe_after_exit(&dir).unwrap();
+        std::thread::sleep(Duration::from_secs(4));
+        assert!(exe.exists(), "still in use");
+        drop(in_use);
+        let gone = (0..50).any(|_| {
+            std::thread::sleep(Duration::from_millis(200));
+            !dir.exists()
+        });
+        assert!(gone, "the exe and its empty folder are deleted");
     }
 
     #[test]
