@@ -1,5 +1,5 @@
-//! Tamil mode per app: each app keeps the mode last set in it. Kept in
-//! memory only, until Ezhuthu quits.
+//! Tamil mode per app: it is on only in the apps the user turned it on in.
+//! Kept in memory only, until Ezhuthu quits.
 
 use std::collections::HashMap;
 
@@ -16,27 +16,42 @@ pub struct Apps {
     /// The app in front (its exe), not counting the taskbar and our windows.
     current: Option<String>,
     modes: HashMap<String, bool>,
+    /// The mode set while no app was in front, for the next one.
+    next: Option<bool>,
 }
 
 impl Apps {
-    /// `app` came to the front. Returns the mode last set in it, if any: an
-    /// app Tamil mode was never turned on or off in goes on as it is.
-    pub fn switch_to(&mut self, app: String) -> Option<bool> {
-        let mode = self.modes.get(&app).copied();
+    /// `app` came to the front. Returns its mode: the one last set in it,
+    /// off if it was never set.
+    pub fn switch_to(&mut self, app: String) -> bool {
+        if let Some(on) = self.next.take() {
+            self.modes.insert(app.clone(), on);
+        }
+        let on = self.modes.get(&app).copied().unwrap_or(false);
         self.current = Some(app);
-        mode
+        on
     }
 
     /// The user turned Tamil mode on or off.
     pub fn set(&mut self, on: bool) {
-        if let Some(app) = &self.current {
-            self.modes.insert(app.clone(), on);
+        match &self.current {
+            Some(app) => {
+                self.modes.insert(app.clone(), on);
+            }
+            None => self.next = Some(on),
         }
+    }
+
+    /// One of our own windows was in front: what is set now is for the app
+    /// the user goes to next.
+    pub fn leave(&mut self) {
+        self.current = None;
     }
 
     /// The setting was turned off.
     pub fn forget(&mut self) {
         self.modes.clear();
+        self.next = None;
     }
 }
 
@@ -85,16 +100,28 @@ mod tests {
     #[test]
     fn apps_keep_the_mode_set_in_them() {
         let mut apps = Apps::default();
-        apps.set(true); // no app seen yet: nothing to remember
-        assert_eq!(apps.switch_to("word".into()), None);
+        assert!(!apps.switch_to("word".into()));
         apps.set(true);
-        assert_eq!(apps.switch_to("code".into()), None, "goes on as it is");
+        assert!(!apps.switch_to("code".into()), "off where it was never on");
+        assert!(apps.switch_to("word".into()));
         apps.set(false);
-        assert_eq!(apps.switch_to("word".into()), Some(true));
-        assert_eq!(apps.switch_to("code".into()), Some(false));
-        assert_eq!(apps.switch_to("notepad".into()), None);
+        assert!(!apps.switch_to("code".into()));
+        assert!(!apps.switch_to("word".into()));
+        apps.set(true);
         apps.forget();
-        assert_eq!(apps.switch_to("word".into()), None);
+        assert!(!apps.switch_to("word".into()));
+    }
+
+    #[test]
+    fn a_mode_set_outside_any_app_is_for_the_next_one() {
+        let mut apps = Apps::default();
+        apps.set(true); // from the tray, before any app was in front
+        assert!(apps.switch_to("word".into()));
+        assert!(!apps.switch_to("code".into()), "only the next one");
+        apps.leave(); // "Start typing" in the welcome tour
+        apps.set(true);
+        assert!(apps.switch_to("notepad".into()));
+        assert!(!apps.switch_to("code".into()));
     }
 
     #[test]

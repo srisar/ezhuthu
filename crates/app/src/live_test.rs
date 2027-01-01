@@ -191,11 +191,18 @@ fn scenario() {
         type_keys(keys);
         settled()[before.len()..].to_string()
     };
-    assert_eq!(typed_in(second, "amma "), "அம்மா ", "goes on in Tamil");
+    assert_eq!(
+        typed_in(second, "amma "),
+        "amma ",
+        "off where it was never on"
+    );
     // SAFETY: a message to our own window.
     unsafe { PostMessageW(Some(main), WM_APP_TOGGLE, WPARAM(0), LPARAM(0)) }.unwrap();
     std::thread::sleep(Duration::from_millis(300));
-    assert_eq!(typed_in(second, "amma "), "amma ", "off here");
+    assert_eq!(typed_in(second, "amma "), "அம்மா ", "on here now");
+    // SAFETY: as above.
+    unsafe { PostMessageW(Some(main), WM_APP_TOGGLE, WPARAM(0), LPARAM(0)) }.unwrap();
+    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(typed_in(first, "amma "), "அம்மா ", "still on there");
     assert_eq!(typed_in(second, "amma "), "amma ", "still off here");
     println!("each browser kept its own mode");
@@ -218,10 +225,64 @@ fn other_page(first: HWND) -> Option<HWND> {
     }
 }
 
+/// Types nothing: turns Tamil mode on in the first page that comes to the
+/// front, then expects it off in the second and on when the first is back.
+/// Open the page in two different browsers, one after the other, then close
+/// the second.
+fn mode_follows_the_app() {
+    let start = Instant::now();
+    let on = || app::TAMIL_ON.load(std::sync::atomic::Ordering::SeqCst);
+    let (mut seen, mut first): (Vec<Option<String>>, bool) = (Vec::new(), false);
+    let mut shown = (None, false);
+    while start.elapsed().as_secs() < 25 {
+        std::thread::sleep(Duration::from_millis(50));
+        // SAFETY: plain query.
+        let front = apps::app_of(unsafe { GetForegroundWindow() });
+        if shown != (front.clone(), on()) {
+            shown = (front.clone(), on());
+            let name = front.as_deref().and_then(|f| f.rsplit('\\').next());
+            println!(
+                "{:>5} ms: {name:?} Tamil {}",
+                start.elapsed().as_millis(),
+                on()
+            );
+        }
+        if text().is_none() {
+            continue;
+        }
+        std::thread::sleep(Duration::from_millis(700));
+        if seen.len() == 1 && front != seen[0] {
+            assert!(!on(), "off in an app it was never turned on in");
+            seen.push(front);
+        } else if seen.is_empty() {
+            let main = ours(w!("ezhuthu.main")).expect("main window");
+            // SAFETY: a message to our own window.
+            unsafe { PostMessageW(Some(main), WM_APP_TOGGLE, WPARAM(0), LPARAM(0)) }.unwrap();
+            println!("  toggled");
+            seen.push(front);
+        } else if seen.len() == 2 && front == seen[0] {
+            first = true;
+            break;
+        }
+    }
+    assert!(first, "the first page never came back to the front");
+    assert!(on(), "Tamil mode is on again in the first app");
+}
+
 #[test]
 #[ignore]
 fn types_into_the_test_page() {
-    let typist = std::thread::spawn(|| {
+    run(scenario);
+}
+
+#[test]
+#[ignore]
+fn mode_follows_the_app_in_front() {
+    run(mode_follows_the_app);
+}
+
+fn run(scenario: fn()) {
+    let typist = std::thread::spawn(move || {
         let result = std::panic::catch_unwind(scenario);
         if let Some(main) = ours(w!("ezhuthu.main")) {
             // SAFETY: asks our own window to quit, as the installer does.

@@ -129,6 +129,10 @@ enum Status {
     Failed(String),
 }
 
+/// Whether Tamil mode is on, for the live tests (`App` is another thread's).
+#[cfg(test)]
+pub static TAMIL_ON: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 struct App {
     main: HWND,
     popup: Popup,
@@ -951,6 +955,8 @@ impl App {
             self.cache.clear();
             self.completions.clear();
         }
+        #[cfg(test)]
+        TAMIL_ON.store(self.on, std::sync::atomic::Ordering::SeqCst);
         self.watch_foreground();
         let tip = tooltip(&self.config, self.on);
         self.tray.set_state(self.on, &tip);
@@ -1481,8 +1487,8 @@ impl App {
         self.discard();
         if self.config.mode_per_app
             && let Some(app) = apps::app_of(fg)
-            && let Some(on) = self.apps.switch_to(app)
         {
+            let on = self.apps.switch_to(app);
             self.set_mode(on, false);
         }
     }
@@ -2107,6 +2113,7 @@ fn welcome_closed(start_typing: bool) {
             }
         }
         if start_typing {
+            a.apps.leave();
             a.choose_mode(true);
         }
     });
@@ -2189,9 +2196,12 @@ fn apply_settings(v: &settings::Values) -> Result<(), String> {
         if new.beam != a.config.beam {
             a.restart_engine(new.beam);
         }
-        a.config = new;
-        if !a.config.mode_per_app {
-            a.apps.forget();
+        let per_app_before = std::mem::replace(&mut a.config, new).mode_per_app;
+        match (per_app_before, a.config.mode_per_app) {
+            // The app Tamil mode is on in now keeps it.
+            (false, true) => a.apps.set(a.on),
+            (_, false) => a.apps.forget(),
+            _ => {}
         }
         a.watch_foreground();
         let tip = tooltip(&a.config, a.on);

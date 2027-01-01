@@ -688,7 +688,7 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
             (X, per_app_y, 330, 22),
         )?);
         shortcuts.push(help(
-            "Going back to an app brings back the mode you last set in it.",
+            "It's on only in the apps you turn it on in. Off: one mode for all apps.",
             X + CHECK_TEXT,
             per_app_y + 22,
         )?);

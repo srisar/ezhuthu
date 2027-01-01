@@ -58,7 +58,7 @@ pub struct Config {
     pub predict: bool,
     /// Backspace right after a word opens it again (see `App::reopen_last`).
     pub reopen_words: bool,
-    /// Each app keeps the mode last set in it (see `apps`).
+    /// Tamil mode is on only in the apps it was turned on in (see `apps`).
     pub mode_per_app: bool,
     pub theme: Theme,
     /// The welcome tour has been shown (it opens by itself until then).
@@ -162,8 +162,8 @@ impl Config {
              # suggestion or change its letters.\n\
              reopen_words = {}\n\
              \n\
-             # Tamil mode is remembered for each app until Ezhuthu quits; apps it\n\
-             # wasn't turned on or off in go on with the current mode.\n\
+             # Tamil mode is on only in the apps you turn it on in, until Ezhuthu\n\
+             # quits. false: one mode for all apps.\n\
              mode_per_app = {}\n\
              \n\
              # Popup colours: \"system\" follows Windows' light/dark mode; or\n\
