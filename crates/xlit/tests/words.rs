@@ -45,7 +45,7 @@ fn acceptance_words_in_top5() {
     let start = Instant::now();
     for (word, expected) in &rows {
         let cands: Vec<String> = xlit()
-            .transliterate(word)
+            .suggest(word)
             .unwrap()
             .into_iter()
             .map(|c| c.text)
@@ -102,7 +102,7 @@ fn rejects_input_without_latin_letters() {
 #[test]
 fn completions_go_on_from_the_first_suggestion() {
     for word in ["kadal", "kaadhal", "naalai", "uppu", "kattil", "thottam"] {
-        let cands = xlit().transliterate(word).unwrap();
+        let cands = xlit().suggest(word).unwrap();
         let stem = cands[0].text.trim_end_matches('\u{0BCD}');
         if let Some(whole) = xlit().complete(&cands, 0.5) {
             assert!(

@@ -40,7 +40,7 @@ Ezhuthu is a free, open-source Tamil phonetic keyboard for Windows. Press a shor
 ## Features
 
 - **Works everywhere:** Notepad, Word, browsers, VS Code, chat apps and the Start menu search box.
-- **Suggestions at the cursor:** up to 9 Tamil candidates per word, ranked by how common each word is. Pick one with a number or the arrow keys.
+- **Suggestions at the cursor:** up to 9 Tamil candidates per word, ranked by how well each fits your letters and how common it is. Short spellings work too: `vazhkai` and `thanneer` find வாழ்க்கை and தண்ணீர். Pick one with a number or the arrow keys.
 - **English when you need it:** the last suggestion is always the word exactly as you typed it, so a few English words don't need a mode switch.
 - **Learns your words:** pick a different suggestion once and it comes first next time.
 - **Completes words:** after 3 letters, a longer word you use often shows dimmed beside your word; Tab inserts it. Space always inserts just what you typed.
@@ -135,7 +135,7 @@ Ezhuthu is written in Rust with plain Win32 (the `windows` crate). There are no 
 
 | Crate | What it is |
 |---|---|
-| `crates/xlit` | `ezhuthu-xlit`: model loading, beam search and word-frequency rescoring on [tract](https://github.com/sonos/tract), plus `xlit-cli` |
+| `crates/xlit` | `ezhuthu-xlit`: model loading and beam search on [tract](https://github.com/sonos/tract), dictionary lookup by sound, ranking, plus `xlit-cli` |
 | `crates/app` | `ezhuthu.exe`: the tray app, keyboard hook, popup and Settings window |
 | `crates/install` | install, uninstall and autostart logic shared by the app and setup |
 | `crates/setup` | `ezhuthu-setup.exe`: the installer, with the app and model embedded |
@@ -178,7 +178,7 @@ cargo run --release --bin xlit-cli -- --bench tests/words.tsv
 cargo test --release -p ezhuthu-xlit
 ```
 
-The tests check the §8 acceptance words (each expected word in the top 5) and exact top-5 parity with the Python reference on `tests/golden_top5.tsv`. To regenerate that file after re-exporting, run `uv run python xlit_ref.py --golden ../../tests/parity_words.txt > ../../tests/golden_top5.tsv` from `tools/export`.
+The tests check the §8 acceptance words (each expected word in the top 5), how often the right word comes first on the 420 words of `tests/accuracy_words.tsv` (add `-- --nocapture` to see the misses), and exact top-5 parity with the Python reference on `tests/golden_top5.tsv`. To regenerate that file after re-exporting, run `uv run python xlit_ref.py --golden ../../tests/parity_words.txt > ../../tests/golden_top5.tsv` from `tools/export`.
 
 To measure whole-word prediction, run `cargo run --release -p ezhuthu-xlit --example predict_eval`: it types each word of `tests/predict_words.txt` letter by letter and reports how often the word is already offered after 3, 4, 5… letters, and how many letters that saves.
 

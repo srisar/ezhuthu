@@ -54,7 +54,7 @@ fn main() -> Result<()> {
     // And on finished words, where any completion is a distraction.
     let mut finished = Vec::new();
     for word in &words {
-        let cands = xlit.transliterate(word)?;
+        let cands = xlit.suggest(word)?;
         let Some(target) = cands.first().map(|c| c.text.clone()) else {
             continue;
         };
@@ -64,7 +64,7 @@ fn main() -> Result<()> {
         let mut hit_at = None;
         for len in 3..word.len() {
             let prefix = &word[..len];
-            let cands = xlit.transliterate(prefix)?;
+            let cands = xlit.suggest(prefix)?;
             let start = Instant::now();
             let predicted = xlit.predict(&cands, SHOWN);
             prefixes += 1;

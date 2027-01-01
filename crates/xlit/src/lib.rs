@@ -6,6 +6,7 @@
 
 mod beam;
 mod rescore;
+mod sound;
 mod vocab;
 mod word_freq;
 
@@ -13,6 +14,7 @@ use std::path::Path;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use sound::{SoundIndex, distance};
 use tract_onnx::prelude::*;
 
 pub use beam::{Hypo, MAX_LEN};
@@ -31,6 +33,17 @@ pub struct Candidate {
     pub score: f32,
 }
 
+/// How `suggest` ranks: the beam score, plus `COMMON` times the log of the
+/// word's probability (at least `RAREST`, also for unknown words), minus
+/// `FIT` times its `distance` from the letters. Tuned on every other word of
+/// `tests/accuracy_words.tsv`; anything near these values does as well.
+const COMMON: f32 = 0.2;
+const RAREST: f64 = 1e-8;
+const FIT: f32 = 0.25;
+/// A candidate this much further from the letters than the model's best is junk.
+const MAX_OFF: f32 = 1.0;
+const MAX_OFF_PER_LETTER: f32 = 0.2;
+
 type Plan = Arc<TypedRunnableModel>;
 
 pub struct Transliterator {
@@ -41,6 +54,8 @@ pub struct Transliterator {
     lang_tok: u32,
     beam: usize,
     word_freq: Option<WordFreq>,
+    /// The dictionary's words by sound (built with `word_freq`).
+    sounds: Option<SoundIndex>,
 }
 
 impl Transliterator {
@@ -52,19 +67,31 @@ impl Transliterator {
             .lang_token(TARGET_LANG)
             .context("vocab_src.json has no __ta__ token")?;
         let freq_path = assets.join(WORD_FREQ_FILE);
-        let word_freq = if freq_path.exists() {
-            Some(WordFreq::load(&freq_path)?)
-        } else {
-            None
-        };
+        // The dictionary is indexed while the model loads.
+        let (dictionary, encoder, decoder) = std::thread::scope(|s| {
+            let dictionary = s.spawn(|| -> Result<_> {
+                if !freq_path.exists() {
+                    return Ok((None, None));
+                }
+                let words = WordFreq::load(&freq_path)?;
+                let sounds = SoundIndex::build(&words);
+                Ok((Some(words), Some(sounds)))
+            });
+            let encoder = load_plan(&assets.join("xlit_encoder.onnx"));
+            let decoder = load_plan(&assets.join("xlit_decoder.onnx"));
+            let dictionary = dictionary.join().expect("indexing the dictionary");
+            (dictionary, encoder, decoder)
+        });
+        let (word_freq, sounds) = dictionary?;
         Ok(Self {
-            encoder: load_plan(&assets.join("xlit_encoder.onnx"))?,
-            decoder: load_plan(&assets.join("xlit_decoder.onnx"))?,
+            encoder: encoder?,
+            decoder: decoder?,
             src,
             tgt,
             lang_tok,
             beam: DEFAULT_BEAM,
             word_freq,
+            sounds,
         })
     }
 
@@ -76,6 +103,7 @@ impl Transliterator {
     /// Drops the word-frequency dictionary (raw beam order from then on).
     pub fn without_word_freq(mut self) -> Self {
         self.word_freq = None;
+        self.sounds = None;
         self
     }
 
@@ -87,16 +115,57 @@ impl Transliterator {
     /// Source ids as the official engine builds them: `[__ta__, c1..cn, </s>]`
     /// from the last run of ASCII letters, lowercased.
     pub fn encode_source(&self, word: &str) -> Option<Vec<u32>> {
-        let lower = word.trim().to_ascii_lowercase();
-        let run = lower
-            .split(|c: char| !c.is_ascii_lowercase())
-            .rfind(|s| !s.is_empty())?;
+        let run = typed_letters(word)?;
         let mut ids = Vec::with_capacity(run.len() + 2);
         ids.push(self.lang_tok);
         let mut buf = [0u8; 4];
         ids.extend(run.chars().map(|c| self.src.id(c.encode_utf8(&mut buf))));
         ids.push(self.src.eos);
         Some(ids)
+    }
+
+    /// The best `beam` Tamil words for one romanized word, best first: the
+    /// model's candidates together with the dictionary words that sound like
+    /// the letters (the model often misses a doubled consonant or a long
+    /// vowel), ranked by the model's score, how common the word is and how
+    /// well it fits the letters. Candidates that don't fit are left out, so
+    /// there may be fewer. Without the dictionary, the model's own order.
+    /// `score` is the beam score; a word the model didn't come up with gets
+    /// its lowest.
+    pub fn suggest(&self, word: &str) -> Result<Vec<Candidate>> {
+        let mut cands = self.transliterate_raw(word)?;
+        let (Some(words), Some(sounds), Some(typed)) =
+            (&self.word_freq, &self.sounds, typed_letters(word))
+        else {
+            return Ok(cands);
+        };
+        let lowest = cands.iter().map(|c| c.score).fold(f32::INFINITY, f32::min);
+        // How loosely the model's best fits: loanwords ("computer") are typed
+        // as in English, so nothing fits them closely.
+        let loose = cands.first().map_or(0.0, |c| distance(&typed, &c.text));
+        let limit = loose + MAX_OFF + MAX_OFF_PER_LETTER * typed.len() as f32;
+        for (text, _) in sounds.lookup(words, &typed) {
+            if !cands.iter().any(|c| c.text == text) {
+                cands.push(Candidate {
+                    text,
+                    score: lowest,
+                });
+            }
+        }
+        let mut ranked: Vec<(f32, Candidate)> = cands
+            .into_iter()
+            .filter_map(|c| {
+                let off = distance(&typed, &c.text);
+                if off > limit || c.text.ends_with('ஃ') {
+                    return None;
+                }
+                let p = words.prob(&c.text).unwrap_or(0.0).max(RAREST);
+                Some((c.score + COMMON * p.ln() as f32 - FIT * off, c))
+            })
+            .collect();
+        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        ranked.truncate(self.beam);
+        Ok(ranked.into_iter().map(|(_, c)| c).collect())
     }
 
     /// Top-`beam` Tamil candidates for one romanized word, best first:
@@ -217,6 +286,14 @@ impl Transliterator {
             })
             .collect())
     }
+}
+
+/// The last run of ASCII letters in `word`, lowercased.
+fn typed_letters(word: &str) -> Option<String> {
+    let run = word
+        .split(|c: char| !c.is_ascii_alphabetic())
+        .rfind(|s| !s.is_empty())?;
+    Some(run.to_ascii_lowercase())
 }
 
 fn tensor_i64(shape: &[usize], data: impl Iterator<Item = i64>) -> Result<Tensor> {

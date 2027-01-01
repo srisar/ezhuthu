@@ -1,6 +1,6 @@
 //! `xlit-cli natchathiram` prints the top-5 Tamil candidates.
 //!
-//! Options: `--raw` (skip word-frequency rescoring), `--assets DIR`
+//! Options: `--raw` (the model alone, without the dictionary), `--assets DIR`
 //! (default: $EZHUTHU_ASSETS, ./assets, then the
 //! workspace assets/), `--beam N`, `--bench FILE` (time every first-column
 //! word in a TSV, e.g. tests/words.tsv).
@@ -57,7 +57,7 @@ fn main() -> Result<()> {
         "loaded in {:.0} ms ({})",
         t0.elapsed().as_secs_f64() * 1000.0,
         if xlit.has_word_freq() {
-            "word-frequency rescoring on"
+            "with the dictionary"
         } else {
             "raw beam order"
         }
@@ -71,7 +71,7 @@ fn main() -> Result<()> {
     }
     for word in &words {
         let t = Instant::now();
-        let cands = xlit.transliterate(word)?;
+        let cands = xlit.suggest(word)?;
         println!("{word}  ({:.1} ms)", t.elapsed().as_secs_f64() * 1000.0);
         for (i, c) in cands.iter().enumerate() {
             println!("  {}. {}\t{:.4}", i + 1, c.text, c.score);
@@ -87,13 +87,13 @@ fn run_bench(xlit: &Transliterator, file: &Path) -> Result<()> {
         .filter_map(|l| l.split('\t').next())
         .filter(|w| !w.trim().is_empty())
         .collect();
-    xlit.transliterate(words[0])?; // warm-up
+    xlit.suggest(words[0])?; // warm-up
     const ROUNDS: usize = 5;
     let mut times = Vec::new();
     for word in &words {
         let t = Instant::now();
         for _ in 0..ROUNDS {
-            xlit.transliterate(word)?;
+            xlit.suggest(word)?;
         }
         let ms = t.elapsed().as_secs_f64() * 1000.0 / ROUNDS as f64;
         println!("{word:20} {ms:7.1} ms");
