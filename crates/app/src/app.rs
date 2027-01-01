@@ -504,6 +504,11 @@ struct Pressed {
 }
 
 impl Pressed {
+    /// Whether the focus stays where it is when an app gets this key.
+    fn stays(&self, vk: u16) -> bool {
+        self.ch.is_some() || vk == VK_BACK.0 || vk == VK_DELETE.0
+    }
+
     fn now(ev: &KeyEvent) -> Self {
         Self {
             ctrl: down(VK_CONTROL.0),
@@ -1341,9 +1346,19 @@ impl App {
             None => self.press(VK_BACK.0),
         }
         let mut held = held.into_iter();
+        // After a held Tab, Enter or arrow the focus may be elsewhere, even
+        // in a password field, which isn't known until the key arrives
+        // there: what was typed after it is passed on as it is.
+        let mut focus_known = true;
         while let Some((ev, pressed)) = held.next() {
-            if !self.on_key(ev, pressed) {
+            let ours = if focus_known || !ev.down {
+                self.on_key(ev, pressed)
+            } else {
+                false
+            };
+            if !ours {
                 self.emit_key(ev);
+                focus_known &= !ev.down || pressed.stays(ev.vk);
             }
             // Another word was typed and is being opened again.
             if let Some(again) = &mut self.reopening {
@@ -2115,6 +2130,13 @@ fn apply_settings(v: &settings::Values) -> Result<(), String> {
         }
         for (key, word) in &v.forget {
             a.context_dirty |= a.context.forget_word(key, word);
+        }
+        // Removing all words of either list leaves no trace in context, also
+        // of words that were in neither.
+        let all_gone = (!v.forget.is_empty() && a.history.entries().is_empty())
+            || (!v.learned_changes.is_empty() && a.learned.entries().is_empty());
+        if all_gone {
+            a.context_dirty |= a.context.clear();
         }
         a.save_words()
             .map_err(|e| format!("Couldn't save: {e:#}"))?;

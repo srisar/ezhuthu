@@ -118,6 +118,13 @@ impl Context {
         self.retain(|k, previous, w| (k, w) != (key, word) && previous != word)
     }
 
+    /// Forgets everything.
+    pub fn clear(&mut self) -> bool {
+        let any = !self.choices.is_empty();
+        self.choices.clear();
+        any
+    }
+
     fn to_tsv(&self) -> String {
         let mut lines: Vec<String> = (self.choices.iter())
             .flat_map(|(key, after)| {
@@ -178,6 +185,10 @@ mod tests {
         assert!(!c.forget_word("puli", TAMARIND));
         assert!(c.forget_key("pal"));
         assert_eq!(c.len(), 0);
+        assert!(!c.clear());
+        c.record("உப்பு", "puli", TAMARIND, Some(TIGER));
+        assert!(c.clear());
+        assert_eq!(c.to_tsv(), "", "the file is deleted");
     }
 
     #[test]

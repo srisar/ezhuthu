@@ -93,7 +93,7 @@ The last row is always the word exactly as you typed it, marked **EN**: press it
 
 Ezhuthu remembers your choices. When you insert a suggestion other than the first, it comes first the next time you type that word, marked with a sparkle ✨. Pick the original first suggestion again to undo this. Only the words you picked are kept, in `%APPDATA%\ezhuthu\learned.tsv` on your PC. See, change, add or remove them on the **Words** tab in Settings, or turn learning off on General.
 
-Some spellings mean two words: `puli` can be புலி or புளி. When you pick another suggestion, Ezhuthu also remembers the word you typed just before it, so each one comes first where you use it. This is learned only from your picks. Only those word pairs are kept, in `%APPDATA%\ezhuthu\context.tsv`. Changing or removing a word on the **Words** tab, or removing it on the **History** tab, forgets its pairs too.
+Some spellings mean two words: `puli` can be புலி or புளி. When you pick another suggestion, Ezhuthu also remembers the word you typed just before it, so each one comes first where you use it. This is learned only from your picks. Only those word pairs are kept, in `%APPDATA%\ezhuthu\context.tsv`. Changing or removing a word on the **Words** tab, or removing it on the **History** tab, forgets its pairs too, and removing all words on either tab forgets every pair.
 
 Picked the wrong word? Press **Backspace** right after it. The word is selected in your app and its suggestions open again with the letters you typed: pick another, or go on deleting and typing letters. **Esc** leaves the word as it was. In apps that don't let Ezhuthu select the word, Backspace deletes a character as usual. Turn this off on Settings > Shortcuts.
 
