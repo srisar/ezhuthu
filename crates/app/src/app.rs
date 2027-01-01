@@ -1555,6 +1555,10 @@ impl App {
                 self.flush_posted = true;
                 post(self.main, WM_APP_FLUSH);
             }
+            if ev.vk == VK_TAB.0 {
+                // A Tab that had to wait reaches the app now.
+                self.tabbed = Some(Instant::now());
+            }
             return false;
         }
         if !self.on || is_modifier(ev.vk) {
@@ -1607,7 +1611,12 @@ impl App {
         let Some(at) = self.tabbed else {
             return false;
         };
-        let moving = at.elapsed() < TAB_SETTLE || !self.outbox.is_empty() || self.waiting();
+        if !self.outbox.is_empty() || self.waiting() {
+            // Not there yet: the wait starts when it is.
+            self.tabbed = Some(Instant::now());
+            return true;
+        }
+        let moving = at.elapsed() < TAB_SETTLE;
         if !moving {
             self.tabbed = None;
         }
