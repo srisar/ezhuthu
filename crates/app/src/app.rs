@@ -1628,7 +1628,7 @@ fn suggest_words(key: &str) -> Vec<String> {
     let Some(xlit) = with_app(|a| a.xlit.clone()).flatten() else {
         return Vec::new();
     };
-    xlit.transliterate(key)
+    xlit.suggest(key)
         .map(|c| c.into_iter().map(|c| c.text).collect())
         .unwrap_or_default()
 }

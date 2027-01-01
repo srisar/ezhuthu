@@ -33,7 +33,7 @@ const MIN_SHARE: f32 = 0.5;
 
 /// Candidates for `key`, and a dictionary completion once it is long enough.
 pub fn suggest(xlit: &Transliterator, key: &str) -> (Vec<String>, Option<String>) {
-    let cands = xlit.transliterate(key).unwrap_or_default();
+    let cands = xlit.suggest(key).unwrap_or_default();
     let completion = if key.len() >= COMPLETE_FROM {
         xlit.complete(&cands, MIN_SHARE)
     } else {

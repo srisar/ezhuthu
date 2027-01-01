@@ -55,6 +55,18 @@ impl WordFreq {
         self.count == 0
     }
 
+    /// Puts the characters of word `i` (in dictionary order) in `out`.
+    pub(crate) fn chars(&self, i: usize, out: &mut Vec<char>) {
+        out.clear();
+        out.extend(self.record(i).0.iter().map(|&b| decode_char(b)));
+    }
+
+    /// Word `i` and its probability.
+    pub(crate) fn word(&self, i: usize) -> (String, f32) {
+        let (word, p) = self.record(i);
+        (decode_word(word), p)
+    }
+
     fn records_start(&self) -> usize {
         HEADER + 4 * self.count
     }
@@ -164,16 +176,15 @@ impl WordFreq {
 
 /// The inverse of `encode_word`.
 fn decode_word(bytes: &[u8]) -> String {
-    bytes
-        .iter()
-        .map(|&b| {
-            if b < 0x80 {
-                b as char
-            } else {
-                char::from_u32(0x0B80 + (b as u32 - 0x80)).unwrap_or(char::REPLACEMENT_CHARACTER)
-            }
-        })
-        .collect()
+    bytes.iter().map(|&b| decode_char(b)).collect()
+}
+
+fn decode_char(b: u8) -> char {
+    if b < 0x80 {
+        b as char
+    } else {
+        char::from_u32(0x0B80 + (b as u32 - 0x80)).unwrap_or(char::REPLACEMENT_CHARACTER)
+    }
 }
 
 /// One byte per character: the Tamil block U+0B80..U+0BFF maps to
