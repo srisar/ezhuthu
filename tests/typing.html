@@ -1,0 +1,20 @@
+<!doctype html>
+<!-- For crates/app/src/live_test.rs: shows its text in the title. Add
+     ?editable for an editable page part instead of a text box. -->
+<meta charset="utf-8">
+<title>ezhuthu-test []</title>
+<style>#t { font: 20px "Nirmala UI"; width: 600px; height: 160px; white-space: pre-wrap; border: 1px solid; }</style>
+<body style="margin: 60px">
+<script>
+  const editable = location.search === '?editable';
+  const t = document.createElement(editable ? 'div' : 'textarea');
+  t.id = 't';
+  if (editable) t.contentEditable = true;
+  document.body.append(t);
+  t.focus();
+  addEventListener('load', () => t.focus());
+  t.addEventListener('input', () => {
+    const text = (editable ? t.textContent : t.value).replaceAll('\u00a0', ' ');
+    document.title = `ezhuthu-test [${text}]`;
+  });
+</script>

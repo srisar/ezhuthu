@@ -11,9 +11,9 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
 
-use crate::learned;
+use crate::{files, learned};
 
 /// Words kept at most; the least used make room for new ones.
 const MAX_WORDS: usize = 20_000;
@@ -50,19 +50,13 @@ pub fn now() -> u64 {
 
 impl History {
     pub fn path() -> Result<PathBuf> {
-        let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
-        Ok(PathBuf::from(appdata).join("ezhuthu").join("history.tsv"))
+        files::path("history.tsv")
     }
 
     /// Reads the file; a missing file is an empty history, and lines that
     /// don't parse are skipped.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        Ok(Self::parse(&text))
+        Ok(Self::parse(&files::read(path)?))
     }
 
     fn parse(text: &str) -> Self {
@@ -77,7 +71,7 @@ impl History {
             let (Ok(count), Ok(last)) = (count.parse(), last.parse()) else {
                 continue;
             };
-            if learned::valid(key, word) {
+            if learned::valid(key, word) && count > 0 {
                 words.insert((key.to_string(), word.to_string()), Use { count, last });
             }
         }
@@ -116,6 +110,17 @@ impl History {
             .or_insert(Use { count: 0, last: at });
         used.count = used.count.saturating_add(1);
         used.last = at;
+    }
+
+    /// Takes back one use of `word`: it was corrected right after.
+    pub fn take_back(&mut self, key: &str, word: &str) {
+        let entry = (key.to_string(), word.to_string());
+        if let Some(used) = self.words.get_mut(&entry) {
+            used.count -= 1;
+            if used.count == 0 {
+                self.words.remove(&entry);
+            }
+        }
     }
 
     /// The word to complete `typed` to: the best word once inserted for
@@ -179,21 +184,7 @@ impl History {
 
     /// Writes the file, or deletes it when the history is empty.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if self.words.is_empty() {
-            return match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    Err(e).with_context(|| format!("deleting {}", path.display()))
-                }
-                _ => Ok(()),
-            };
-        }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        let tmp = path.with_extension("tsv.tmp");
-        std::fs::write(&tmp, self.to_tsv())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        files::write(path, &self.to_tsv())
     }
 }
 
@@ -266,6 +257,18 @@ mod tests {
         assert!(h.forget(&[gone("natpu", "நட்பு"), gone("nope", "இல்லை")]));
         assert_eq!(keys(&h), ["kadal", "amma"]);
         assert!(!h.forget(&[gone("natpu", "நட்பு")]));
+    }
+
+    #[test]
+    fn a_corrected_word_does_not_count() {
+        let mut h = History::default();
+        h.record_at("puli", "புலி", 10);
+        h.record_at("puli", "புலி", 20);
+        h.take_back("puli", "புலி");
+        assert_eq!(h.entries()[0].count, 1);
+        h.take_back("puli", "புலி");
+        h.take_back("puli", "புலி");
+        assert_eq!(h.len(), 0);
     }
 
     #[test]

@@ -7,21 +7,28 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod apps;
 mod badge;
 mod canvas;
 mod caret;
 mod compose;
 mod config;
+mod context;
 mod convert;
 mod engine;
+mod files;
 mod focus;
 mod history;
 mod hotkey;
 mod insert;
 mod learned;
+#[cfg(test)]
+mod live_test;
 mod popup;
+mod scintilla;
 mod settings;
 mod shape;
+mod target;
 mod tray;
 mod welcome;
 mod win;

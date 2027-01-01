@@ -56,6 +56,10 @@ pub struct Config {
     pub remember_picks: bool,
     /// Offer whole words as you type (see `history` and `Transliterator::predict`).
     pub predict: bool,
+    /// Backspace right after a word opens it again (see `App::reopen_last`).
+    pub reopen_words: bool,
+    /// Tamil mode is on only in the apps it was turned on in (see `apps`).
+    pub mode_per_app: bool,
     pub theme: Theme,
     /// The welcome tour has been shown (it opens by itself until then).
     pub welcome_shown: bool,
@@ -71,6 +75,8 @@ impl Default for Config {
             beam: ezhuthu_xlit::DEFAULT_BEAM,
             remember_picks: true,
             predict: true,
+            reopen_words: true,
+            mode_per_app: true,
             theme: Theme::System,
             welcome_shown: false,
             assets_dir: None,
@@ -144,12 +150,21 @@ impl Config {
              beam = {}\n\
              \n\
              # Show the suggestion you picked for a word first next time\n\
-             # (kept in learned.tsv next to this file).\n\
+             # (kept in learned.tsv next to this file), also depending on the word\n\
+             # before it (context.tsv).\n\
              remember_picks = {}\n\
              \n\
              # Complete words after 3 letters (shown dimmed; Tab inserts), from your\n\
              # typing history (kept in history.tsv next to this file) or the dictionary.\n\
              predict = {}\n\
+             \n\
+             # Backspace right after a word opens it again, to choose another\n\
+             # suggestion or change its letters.\n\
+             reopen_words = {}\n\
+             \n\
+             # Tamil mode is on only in the apps you turn it on in, until Ezhuthu\n\
+             # quits. false: one mode for all apps.\n\
+             mode_per_app = {}\n\
              \n\
              # Popup colours: \"system\" follows Windows' light/dark mode; or\n\
              # \"light\" or \"dark\".\n\
@@ -166,6 +181,8 @@ impl Config {
             self.beam,
             self.remember_picks,
             self.predict,
+            self.reopen_words,
+            self.mode_per_app,
             quote(self.theme.as_str()),
             self.welcome_shown,
         )
@@ -252,6 +269,8 @@ mod tests {
             beam: 7,
             remember_picks: false,
             predict: false,
+            reopen_words: false,
+            mode_per_app: false,
             theme: Theme::Dark,
             welcome_shown: true,
             assets_dir: Some(PathBuf::from(r#"D:\it's "odd"\assets"#)),
