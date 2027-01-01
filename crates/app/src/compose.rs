@@ -47,6 +47,15 @@ impl Composer {
         *self = Self::default();
     }
 
+    /// A word typed before, to go on with.
+    pub fn resume(text: &str) -> Self {
+        Self {
+            text: text.to_string(),
+            cursor: text.chars().count(),
+            selected: 0,
+        }
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }

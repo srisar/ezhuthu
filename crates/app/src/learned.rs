@@ -8,7 +8,9 @@
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result};
+use anyhow::Result;
+
+use crate::files;
 
 /// Words remembered at most; picks for new words beyond this are not kept.
 const MAX_WORDS: usize = 50_000;
@@ -36,19 +38,13 @@ pub struct Learned {
 
 impl Learned {
     pub fn path() -> Result<PathBuf> {
-        let appdata = std::env::var_os("APPDATA").context("APPDATA is not set")?;
-        Ok(PathBuf::from(appdata).join("ezhuthu").join("learned.tsv"))
+        files::path("learned.tsv")
     }
 
     /// Reads the file; a missing file is an empty list, and lines that
     /// don't look like a key and a Tamil word are skipped.
     pub fn load(path: &Path) -> Result<Self> {
-        let text = match std::fs::read_to_string(path) {
-            Ok(t) => t,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Self::default()),
-            Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
-        };
-        Ok(Self::parse(&text))
+        Ok(Self::parse(&files::read(path)?))
     }
 
     fn parse(text: &str) -> Self {
@@ -75,13 +71,8 @@ impl Learned {
     /// Moves the remembered word for `key` to the front of `candidates`
     /// (adding it if the model no longer offers it).
     pub fn apply(&self, key: &str, candidates: &mut Vec<String>) {
-        let Some(word) = self.words.get(key) else {
-            return;
-        };
-        match candidates.iter().position(|c| c == word) {
-            Some(0) => {}
-            Some(i) => candidates[..=i].rotate_right(1),
-            None => candidates.insert(0, word.clone()),
+        if let Some(word) = self.words.get(key) {
+            to_front(word, candidates);
         }
     }
 
@@ -144,21 +135,15 @@ impl Learned {
 
     /// Writes the file, or deletes it when nothing is remembered.
     pub fn save(&self, path: &Path) -> Result<()> {
-        if self.words.is_empty() {
-            return match std::fs::remove_file(path) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                    Err(e).with_context(|| format!("deleting {}", path.display()))
-                }
-                _ => Ok(()),
-            };
-        }
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
-        }
-        let tmp = path.with_extension("tsv.tmp");
-        std::fs::write(&tmp, self.to_tsv())
-            .with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))
+        files::write(path, &self.to_tsv())
+    }
+}
+
+/// Moves `word` to the front of `candidates`, adding it if it isn't there.
+pub fn to_front(word: &str, candidates: &mut Vec<String>) {
+    match candidates.iter().position(|c| c == word) {
+        Some(i) => candidates[..=i].rotate_right(1),
+        None => candidates.insert(0, word.to_string()),
     }
 }
 

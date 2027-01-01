@@ -7,7 +7,8 @@
 //! - Space / Enter / a digit commit the word (Tamil text goes to the app);
 //! - when no word is in progress, everything else passes through, so
 //!   digits, punctuation, Enter, arrows and shortcuts work as usual;
-//! - mid-word, any other key commits the word first, then does its job.
+//! - mid-word, any other key commits the word first, then does its job;
+//! - Backspace right after a word opens it again (see `App::reopen_last`).
 //!
 //! Ordering: committed text is queued (`outbox`) and injected from the
 //! message loop, tagged with `insert::MARK`. Until every tagged event has
@@ -31,11 +32,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
 use windows::Win32::UI::Accessibility::{HWINEVENTHOOK, SetWinEventHook, UnhookWinEvent};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HOT_KEY_MODIFIERS, MOD_NOREPEAT,
-    RegisterHotKey, ToUnicodeEx, UnregisterHotKey, VK_BACK, VK_CAPITAL, VK_CONTROL, VK_DELETE,
-    VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LEFT, VK_LMENU, VK_LSHIFT, VK_LWIN,
-    VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_SNAPSHOT,
-    VK_SPACE, VK_TAB, VK_UP,
+    GetAsyncKeyState, GetKeyState, GetKeyboardLayout, HOT_KEY_MODIFIERS, MAPVK_VK_TO_VSC,
+    MOD_NOREPEAT, MapVirtualKeyW, RegisterHotKey, ToUnicodeEx, UnregisterHotKey, VK_BACK,
+    VK_CAPITAL, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_ESCAPE, VK_HOME, VK_LCONTROL, VK_LEFT,
+    VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RIGHT, VK_RMENU, VK_RSHIFT,
+    VK_RWIN, VK_SHIFT, VK_SNAPSHOT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
@@ -50,19 +51,22 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::w;
 
+use crate::apps::{self, Apps};
 use crate::badge::Badge;
 use crate::caret;
 use crate::compose::Composer;
 use crate::config::{Config, InsertMode};
+use crate::context;
 use crate::convert;
 use crate::engine::{COMPLETE_FROM, Engine, Event, suggest};
 use crate::focus;
 use crate::history::History;
 use crate::hotkey::{Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
 use crate::insert::{self, Delivered, Out, Paster, SavedClipboard};
-use crate::learned::Learned;
+use crate::learned::{self, Learned};
 use crate::popup::{Popup, View};
 use crate::settings;
+use crate::target::{Answer, Question, Target};
 use crate::tray::{self, Tray};
 use crate::welcome;
 use crate::win::{error_box, instance};
@@ -80,6 +84,8 @@ const WM_APP_SAVE_LEARNED: u32 = WM_APP + 7;
 const WM_APP_CONVERT: u32 = WM_APP + 8;
 /// The paste thread finished a batch.
 const WM_APP_PASTED: u32 = WM_APP + 9;
+/// An app answered a question about its text (see `target`).
+const WM_APP_TARGET: u32 = WM_APP + 10;
 const CONVERT_HOTKEY_ID: i32 = 2;
 /// Polls convert selection's waits (keys released, clipboard changed).
 const CONVERT_TIMER: usize = 1;
@@ -87,6 +93,14 @@ const CONVERT_TICK_MS: u32 = 30;
 /// Animates convert selection's progress badge (about 60 frames a second).
 const BADGE_TIMER: usize = 2;
 const BADGE_TICK_MS: u32 = 16;
+/// The popup waits this long for an app to say where its caret is, then
+/// shows by the mouse.
+const CARET_TIMER: usize = 3;
+const CARET_WAIT_MS: u32 = 150;
+/// Backspace waits this long for an app to select the last word, then just
+/// deletes a character.
+const REOPEN_TIMER: usize = 4;
+const REOPEN_WAIT_MS: u32 = 900;
 /// Give up on convert selection if the shortcut's keys are still held, or
 /// nothing reaches the clipboard, after this long.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -136,6 +150,25 @@ struct App {
     history: History,
     history_path: Option<PathBuf>,
     history_dirty: bool,
+    /// Picks that depend on the word before, and their file.
+    context: context::Context,
+    context_path: Option<PathBuf>,
+    context_dirty: bool,
+    /// The word just inserted, until another key is pressed.
+    last: Option<Inserted>,
+    /// The Tamil word right before the one being typed.
+    previous: Option<String>,
+    /// Backspace was pressed right after a word: waiting for its app to
+    /// select it. Keys pressed meanwhile are held.
+    reopening: Option<Reopening>,
+    /// The word being typed is this one, opened again: it is selected in
+    /// its app, so whatever is inserted replaces it.
+    reopened: Option<Inserted>,
+    /// Asks the app being typed into, off this thread.
+    target: Target,
+    /// The popup waits for the answer to this question (the caret).
+    placing: Option<u32>,
+    apps: Apps,
     /// Tamil mode: the keyboard hook is installed.
     on: bool,
     kb_hook: Option<HHOOK>,
@@ -181,6 +214,26 @@ fn process_of(hwnd: HWND) -> u32 {
     // SAFETY: plain query.
     unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
     pid
+}
+
+/// A word as it was inserted.
+#[derive(Debug, Clone)]
+struct Inserted {
+    /// The window it was typed into.
+    target: HWND,
+    /// What was typed for it, and the text inserted.
+    typed: String,
+    text: String,
+    /// The word itself, its letters (for the history), and the word before.
+    word: String,
+    key: Option<String>,
+    previous: Option<String>,
+}
+
+struct Reopening {
+    question: u32,
+    word: Inserted,
+    held: Vec<(KeyEvent, Pressed)>,
 }
 
 /// The popup's list: `tamil` suggestions, then the word as typed (English).
@@ -300,6 +353,17 @@ pub fn run() -> Result<()> {
     };
     let history_path = history_path.filter(|_| history.is_some());
     let history = history.unwrap_or_default();
+    let context_path = context::Context::path().ok();
+    let context = match context_path.as_deref().map(context::Context::load) {
+        Some(Ok(c)) => Some(c),
+        Some(Err(e)) => {
+            eprintln!("words in context not loaded: {e:#}");
+            None
+        }
+        None => None,
+    };
+    let context_path = context_path.filter(|_| context.is_some());
+    let context = context.unwrap_or_default();
 
     focus::start();
     let engine = Engine::start(config.assets_dir(), config.beam, main, WM_APP_ENGINE);
@@ -323,6 +387,16 @@ pub fn run() -> Result<()> {
         history,
         history_path,
         history_dirty: false,
+        context,
+        context_path,
+        context_dirty: false,
+        last: None,
+        previous: None,
+        reopening: None,
+        reopened: None,
+        target: Target::start(main, WM_APP_TARGET),
+        placing: None,
+        apps: Apps::default(),
         on: false,
         kb_hook: None,
         fg_hook: None,
@@ -349,6 +423,7 @@ pub fn run() -> Result<()> {
             .notify("Settings file has an error (using defaults)", &e, true);
     }
     app.register_hotkeys();
+    app.watch_foreground();
     let first_run = !app.config.welcome_shown;
     APP.with(|cell| *cell.borrow_mut() = Some(app));
     if first_run {
@@ -416,6 +491,34 @@ fn create_main_window() -> Result<HWND> {
 }
 
 // ---------------------------------------------------------------- app logic
+
+/// What a key means with the modifiers held when it was pressed.
+#[derive(Debug, Clone, Copy)]
+struct Pressed {
+    ctrl: bool,
+    alt: bool,
+    shift: bool,
+    win: bool,
+    /// The character it types, if any.
+    ch: Option<char>,
+}
+
+impl Pressed {
+    fn now(ev: &KeyEvent) -> Self {
+        Self {
+            ctrl: down(VK_CONTROL.0),
+            alt: down(VK_MENU.0),
+            shift: down(VK_SHIFT.0),
+            win: down(VK_LWIN.0) || down(VK_RWIN.0),
+            // Control characters (Tab, Esc, Enter…) count as "not text".
+            ch: ev
+                .down
+                .then(|| key_char(ev.vk as u32, ev.scan))
+                .flatten()
+                .filter(|c| !c.is_control()),
+        }
+    }
+}
 
 /// A key event as seen by the low-level hook.
 #[derive(Clone, Copy)]
@@ -748,7 +851,48 @@ impl App {
         self.hotkey = Some(hotkey);
     }
 
-    fn set_mode(&mut self, on: bool) {
+    /// The user turned Tamil mode on or off.
+    fn choose_mode(&mut self, on: bool) {
+        // SAFETY: plain query.
+        if let Some(app) = apps::app_of(unsafe { GetForegroundWindow() }) {
+            self.apps.switch_to(app);
+        }
+        self.set_mode(on, true);
+        if self.config.mode_per_app {
+            self.apps.set(self.on);
+        }
+    }
+
+    /// Hears of every window that comes to the front, while that matters: in
+    /// Tamil mode (the word is dropped), or if each app has its own mode.
+    fn watch_foreground(&mut self) {
+        let wanted = self.on || self.config.mode_per_app;
+        if wanted == self.fg_hook.is_some() {
+            return;
+        }
+        // SAFETY: installing and removing our own hook; its callback runs
+        // from this thread's message loop.
+        unsafe {
+            if let Some(hook) = self.fg_hook.take() {
+                let _ = UnhookWinEvent(hook);
+                return;
+            }
+            let hook = SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_FOREGROUND,
+                None,
+                Some(foreground_changed),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT,
+            );
+            self.fg_hook = (!hook.0.is_null()).then_some(hook);
+        }
+    }
+
+    /// Turns Tamil mode on or off; `tell` the user about problems (not when
+    /// it only follows the app in front).
+    fn set_mode(&mut self, on: bool, tell: bool) {
         if on == self.on {
             return;
         }
@@ -762,15 +906,6 @@ impl App {
                 self.kb_hook =
                     SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_hook), Some(instance()), 0)
                         .ok();
-                self.fg_hook = Some(SetWinEventHook(
-                    EVENT_SYSTEM_FOREGROUND,
-                    EVENT_SYSTEM_FOREGROUND,
-                    None,
-                    Some(foreground_changed),
-                    0,
-                    0,
-                    WINEVENT_OUTOFCONTEXT,
-                ));
             }
             if self.kb_hook.is_none() {
                 self.on = false;
@@ -779,13 +914,13 @@ impl App {
                     "Windows refused the keyboard hook.",
                     true,
                 );
-            } else if let Status::Failed(e) = &self.status {
+            } else if tell && let Status::Failed(e) = &self.status {
                 let e = e.clone();
                 self.tray.notify("The model isn't loaded", &e, true);
             }
             // SAFETY: plain query.
             let fg = unsafe { GetForegroundWindow() };
-            if !fg.0.is_null() && insert::blocked_by_uipi(fg) {
+            if tell && !fg.0.is_null() && insert::blocked_by_uipi(fg) {
                 self.tray.notify(
                     "This window runs as administrator",
                     "Windows blocks Tamil typing into it; other windows work.",
@@ -793,21 +928,19 @@ impl App {
                 );
             }
         } else {
+            self.give_up_reopening();
             self.discard();
-            // SAFETY: unhooking our own hooks.
-            unsafe {
-                if let Some(h) = self.kb_hook.take() {
-                    let _ = UnhookWindowsHookEx(h);
-                }
-                if let Some(h) = self.fg_hook.take() {
-                    let _ = UnhookWinEvent(h);
-                }
+            self.last = None;
+            if let Some(h) = self.kb_hook.take() {
+                // SAFETY: unhooking our own hook.
+                let _ = unsafe { UnhookWindowsHookEx(h) };
             }
             self.swallowed.clear();
             // Forget what was typed this session.
             self.cache.clear();
             self.completions.clear();
         }
+        self.watch_foreground();
         let tip = tooltip(&self.config, self.on);
         self.tray.set_state(self.on, &tip);
     }
@@ -851,11 +984,19 @@ impl App {
         let mut words = tamil.clone();
         if self.config.remember_picks {
             self.learned.apply(key, &mut words);
+            if let Some(word) = self.context_pick(key) {
+                learned::to_front(word, &mut words);
+            }
         }
         words.truncate(self.tamil_rows());
         let tamil = words.len();
         words.push(self.composer.core().to_string());
         Options { words, tamil }
+    }
+
+    /// The word chosen for `key` before, after the same previous word.
+    fn context_pick(&self, key: &str) -> Option<&str> {
+        self.context.get(self.previous.as_deref()?, key)
     }
 
     /// Records the word being inserted: a Tamil pick (not the English row)
@@ -877,10 +1018,17 @@ impl App {
         let mut changed = false;
         if self.config.remember_picks && chosen < options.tamil {
             let model_top = self.cache.get(&key).and_then(|c| c.first());
-            if self
-                .learned
-                .record(&key, word, model_top.map(String::as_str))
+            let model_top = model_top.map(String::as_str);
+            // What was chosen for this context only says nothing about others.
+            let in_context = self.context_pick(&key) == Some(word.as_str());
+            let usual = self.learned.get(&key).or(model_top).map(str::to_string);
+            if let Some(previous) = &self.previous
+                && (self.context).record(previous, &key, word, usual.as_deref())
             {
+                self.context_dirty = true;
+                changed = true;
+            }
+            if !in_context && self.learned.record(&key, word, model_top) {
                 self.learned_dirty = true;
                 changed = true;
             }
@@ -916,6 +1064,12 @@ impl App {
             (self.history.save(path)).context("the typing history wasn't saved")?;
         }
         self.history_dirty = false;
+        if self.context_dirty
+            && let Some(path) = &self.context_path
+        {
+            (self.context.save(path)).context("the words in context weren't saved")?;
+        }
+        self.context_dirty = false;
         Ok(())
     }
 
@@ -964,6 +1118,33 @@ impl App {
         })
     }
 
+    /// The word being inserted as `text`, to remember until the next key.
+    fn inserted(&self, typed: String, text: String, word: String, key: Option<String>) -> Inserted {
+        Inserted {
+            // SAFETY: plain query.
+            target: unsafe { GetForegroundWindow() },
+            typed,
+            text,
+            word,
+            key,
+            previous: self.previous.clone(),
+        }
+    }
+
+    /// A word opened again is being replaced or deleted: it was a slip, so
+    /// its use doesn't count.
+    fn correct_history(&mut self) {
+        if let Some(Inserted {
+            key: Some(key),
+            word,
+            ..
+        }) = &self.reopened
+        {
+            self.history.take_back(key, word);
+            self.history_dirty = true;
+        }
+    }
+
     /// Tab: inserts the completion plus `suffix`, and remembers it.
     fn complete_word(&mut self, suffix: &str) {
         let Some(completion) = self.completion() else {
@@ -975,8 +1156,15 @@ impl App {
             self.history.record(letters, &completion.word);
             self.history_dirty = true;
         }
+        self.correct_history();
         let text = self.composer.render_word(&completion.word) + suffix;
+        let typed = match &completion.letters {
+            Some(letters) => self.composer.render_word(letters),
+            None => self.composer.text().to_string(),
+        };
+        let inserted = self.inserted(typed, text.clone(), completion.word, completion.letters);
         self.discard();
+        self.last = Some(inserted);
         self.emit(Out::Text(text));
         post(self.main, WM_APP_SAVE_LEARNED);
     }
@@ -1001,7 +1189,10 @@ impl App {
 
     fn after_edit(&mut self) {
         if self.composer.is_empty() {
-            self.hide_popup();
+            if self.reopened.is_some() {
+                self.delete_reopened();
+            }
+            self.discard();
         } else {
             self.request();
             self.note_shown();
@@ -1010,14 +1201,30 @@ impl App {
     }
 
     /// First letter of a word: open the popup at the caret.
-    fn start_word(&mut self, c: char) {
+    fn start_word(&mut self, c: char, last: Option<Inserted>) {
         // SAFETY: plain query.
-        let anchor = caret::find(unsafe { GetForegroundWindow() });
+        let fg = unsafe { GetForegroundWindow() };
         self.composer.clear();
         self.composer.push(c);
         self.shown_key = None;
+        self.reopened = None;
+        // Right after another word and a space: it may tell which one is meant.
+        self.previous = last
+            .filter(|l| l.target == fg && l.text == format!("{} ", l.word))
+            .map(|l| l.word);
         self.request();
         self.note_shown();
+        if let Some(anchor) = caret::of(fg) {
+            self.show_popup(anchor);
+            return;
+        }
+        self.placing = Some(self.target.ask(fg, Question::Caret));
+        // SAFETY: a timer on our own window, killed when it fires.
+        unsafe { SetTimer(Some(self.main), CARET_TIMER, CARET_WAIT_MS, None) };
+    }
+
+    /// Shows the popup for the current word at `anchor` (or moves it there).
+    fn show_popup(&mut self, anchor: caret::Anchor) {
         // Read each time, so a change to Windows' light/dark mode shows at once.
         self.popup.set_dark(self.config.theme.is_dark());
         self.popup.set_dpi(caret::dpi_at(anchor));
@@ -1040,6 +1247,141 @@ impl App {
             );
         }
         self.invalidate();
+    }
+
+    /// No answer yet to where the caret is: show the popup by the mouse. It
+    /// moves if the answer still comes.
+    fn caret_timeout(&mut self) {
+        // SAFETY: killing our own timer.
+        let _ = unsafe { KillTimer(Some(self.main), CARET_TIMER) };
+        if self.placing.is_some() && !self.visible {
+            self.show_popup(caret::at_mouse());
+        }
+    }
+
+    /// Answers from the app being typed into.
+    fn on_target(&mut self) {
+        while let Ok((question, answer)) = self.target.answers.try_recv() {
+            let reopening = (self.reopening.as_ref()).is_some_and(|r| r.question == question);
+            match answer {
+                Answer::Caret(anchor) if self.placing == Some(question) => {
+                    self.placing = None;
+                    if anchor.is_some() || !self.visible {
+                        self.show_popup(anchor.unwrap_or_else(caret::at_mouse));
+                    }
+                }
+                Answer::Selected(anchor) if reopening => {
+                    // SAFETY: plain query.
+                    let fg = unsafe { GetForegroundWindow() };
+                    let anchor = (anchor.or_else(|| caret::of(fg))).unwrap_or_else(caret::at_mouse);
+                    self.finish_reopening(Some(anchor));
+                }
+                Answer::NotSelected if reopening => self.finish_reopening(None),
+                _ => {}
+            }
+        }
+    }
+
+    // ------------------------------------------------------ the last word again
+
+    /// Backspace right after inserting `word`: ask its app to select it. If
+    /// it does, the word is open again, as it was typed, and the next one
+    /// inserted replaces it; else Backspace deletes a character as usual.
+    fn reopen_last(&mut self, word: Inserted) {
+        let question = Question::Select(word.text.clone());
+        self.reopening = Some(Reopening {
+            question: self.target.ask(word.target, question),
+            word,
+            held: Vec::new(),
+        });
+        // SAFETY: a timer on our own window, killed in `finish_reopening`.
+        unsafe { SetTimer(Some(self.main), REOPEN_TIMER, REOPEN_WAIT_MS, None) };
+    }
+
+    /// The app didn't answer in time, or the word isn't wanted any more.
+    fn give_up_reopening(&mut self) {
+        if self.reopening.is_some() {
+            self.target.cancel();
+            self.finish_reopening(None);
+        }
+    }
+
+    /// Forgets about Backspace and the keys pressed after it.
+    fn drop_reopening(&mut self) {
+        if let Some(dropped) = self.reopening.take() {
+            self.target.cancel();
+            for (ev, _) in dropped.held {
+                if !ev.down {
+                    self.swallowed.remove(&ev.vk);
+                }
+            }
+        }
+    }
+
+    /// The word is selected (shown at `anchor`) or can't be; then the keys
+    /// pressed meanwhile have their turn.
+    fn finish_reopening(&mut self, anchor: Option<caret::Anchor>) {
+        let Some(Reopening { word, held, .. }) = self.reopening.take() else {
+            return;
+        };
+        // SAFETY: killing our own timer.
+        let _ = unsafe { KillTimer(Some(self.main), REOPEN_TIMER) };
+        match anchor {
+            Some(anchor) => {
+                self.composer = Composer::resume(&word.typed);
+                self.shown_key = None;
+                self.previous = word.previous.clone();
+                self.ensure_candidates();
+                let row = self.candidates().words.iter().position(|w| *w == word.word);
+                self.composer.select(row.unwrap_or(0));
+                self.note_shown();
+                self.reopened = Some(word);
+                self.show_popup(anchor);
+            }
+            None => self.press(VK_BACK.0),
+        }
+        let mut held = held.into_iter();
+        while let Some((ev, pressed)) = held.next() {
+            if !self.on_key(ev, pressed) {
+                self.emit_key(ev);
+            }
+            // Another word was typed and is being opened again.
+            if let Some(again) = &mut self.reopening {
+                again.held.extend(held);
+                return;
+            }
+        }
+    }
+
+    /// Deletes the word opened again, which is selected in its app.
+    fn delete_reopened(&mut self) {
+        self.correct_history();
+        self.reopened = None;
+        self.press(VK_BACK.0);
+        post(self.main, WM_APP_SAVE_LEARNED);
+    }
+
+    /// Types `vk` (down and up) after any output still waiting.
+    fn press(&mut self, vk: u16) {
+        // SAFETY: plain query.
+        let scan = unsafe { MapVirtualKeyW(vk as u32, MAPVK_VK_TO_VSC) } as u16;
+        for up in [false, true] {
+            self.emit(Out::Key {
+                vk,
+                scan,
+                up,
+                extended: false,
+            });
+        }
+    }
+
+    fn emit_key(&mut self, ev: KeyEvent) {
+        self.emit(Out::Key {
+            vk: ev.vk,
+            scan: ev.scan as u16,
+            up: !ev.down,
+            extended: ev.extended,
+        });
     }
 
     fn hide_popup(&mut self) {
@@ -1095,6 +1437,9 @@ impl App {
     /// screen capture tool after Print Screen (see `Capture`) or the focus
     /// is back where the word is being typed.
     fn on_foreground(&mut self, fg: HWND) {
+        if fg == self.popup.hwnd {
+            return;
+        }
         if let Some(capture) = &mut self.capture {
             if fg == capture.target {
                 self.capture = None;
@@ -1110,11 +1455,21 @@ impl App {
                 _ => {}
             }
         }
+        // Backspace and the keys after it were meant for the other window.
+        self.drop_reopening();
         self.discard();
+        if self.config.mode_per_app
+            && let Some(app) = apps::app_of(fg)
+            && let Some(on) = self.apps.switch_to(app)
+        {
+            self.set_mode(on, false);
+        }
     }
 
     fn discard(&mut self) {
         self.composer.clear();
+        self.reopened = None;
+        self.placing = None;
         self.capture = None;
         self.shown_key = None;
         self.flash = None;
@@ -1128,9 +1483,16 @@ impl App {
         }
         self.ensure_candidates();
         let options = self.candidates();
-        let changed = self.learn(&options);
+        self.correct_history();
+        let changed = self.learn(&options) || self.history_dirty;
         let text = self.composer.render(Some(&options.words)) + suffix;
+        let chosen = options.words.get(self.composer.selected());
+        let word = chosen.or(options.words.first()).cloned();
+        let key = self.composer.key().filter(|_| self.config.predict);
+        let typed = self.composer.text().to_string();
+        let inserted = word.map(|word| self.inserted(typed, text.clone(), word, key));
         self.discard();
+        self.last = inserted;
         self.emit(Out::Text(text));
         // After the text, so it isn't kept waiting for the files.
         if changed {
@@ -1199,34 +1561,52 @@ impl App {
         if self.capture.as_ref().is_some_and(|c| c.target != fg) {
             return false;
         }
-        let swallow = if ev.down {
-            let s = self.on_key_down(ev);
-            if s {
-                self.swallowed.insert(ev.vk);
-            }
-            s
-        } else {
-            self.swallowed.remove(&ev.vk)
-        };
-        if swallow {
+        let pressed = Pressed::now(&ev);
+        // A shortcut can't be held: its Ctrl, Alt or Win may be up by then.
+        if ev.down && (pressed.ctrl || pressed.alt || pressed.win) {
+            self.drop_reopening();
+        }
+        if let Some(reopening) = &mut self.reopening {
+            reopening.held.push((ev, pressed));
+            return true;
+        }
+        if self.on_key(ev, pressed) {
             return true;
         }
         // Passing through: keep it behind any output we haven't delivered.
         if !self.outbox.is_empty() || self.waiting() {
-            self.emit(Out::Key {
-                vk: ev.vk,
-                scan: ev.scan as u16,
-                up: !ev.down,
-                extended: ev.extended,
-            });
+            self.emit_key(ev);
             return true;
         }
         false
     }
 
-    fn on_key_down(&mut self, ev: KeyEvent) -> bool {
-        let (ctrl, alt, shift) = (down(VK_CONTROL.0), down(VK_MENU.0), down(VK_SHIFT.0));
-        let win = down(VK_LWIN.0) || down(VK_RWIN.0);
+    /// Handles one key, pressed now or held: true if it is ours, false if
+    /// the app should get it.
+    fn on_key(&mut self, ev: KeyEvent, pressed: Pressed) -> bool {
+        if !ev.down {
+            return self.swallowed.remove(&ev.vk);
+        }
+        let ours = self.on_key_down(ev, pressed);
+        if ours {
+            self.swallowed.insert(ev.vk);
+        } else {
+            // The app's text changes: the last word isn't right before the
+            // caret any more.
+            self.last = None;
+        }
+        ours
+    }
+
+    fn on_key_down(&mut self, ev: KeyEvent, pressed: Pressed) -> bool {
+        let Pressed {
+            ctrl,
+            alt,
+            shift,
+            win,
+            ch,
+        } = pressed;
+        let last = self.last.take();
         if let Some(h) = self.hotkey {
             let mods = (ctrl as u32 * MOD_CONTROL)
                 | (alt as u32 * MOD_ALT)
@@ -1261,7 +1641,12 @@ impl App {
                 return false;
             }
             match ev.vk {
-                v if v == VK_BACK.0 => self.discard(),
+                v if v == VK_BACK.0 => {
+                    if self.reopened.is_some() {
+                        self.delete_reopened();
+                    }
+                    self.discard();
+                }
                 // Ctrl+← / Ctrl+→: to the start or end of the word.
                 v if v == VK_LEFT.0 || v == VK_RIGHT.0 => {
                     self.composer.cursor_to(v == VK_RIGHT.0);
@@ -1280,7 +1665,27 @@ impl App {
             return true;
         }
         match ev.vk {
-            v if v == VK_ESCAPE.0 && composing => self.discard(),
+            v if v == VK_ESCAPE.0 && composing => {
+                // A word opened again stays as it was: typed over itself,
+                // which also ends the selection.
+                let reopened = self.reopened.take();
+                self.discard();
+                if let Some(word) = reopened {
+                    self.emit(Out::Text(word.text));
+                }
+            }
+            v if v == VK_BACK.0 && !composing => {
+                // Not while it is still on its way to the app.
+                let arrived = self.outbox.is_empty() && !self.waiting() && self.pasting == 0;
+                // SAFETY: plain query.
+                let fg = unsafe { GetForegroundWindow() };
+                match last.filter(|l| l.target == fg) {
+                    Some(word) if self.config.reopen_words && !shift && arrived => {
+                        self.reopen_last(word)
+                    }
+                    _ => return false,
+                }
+            }
             v if v == VK_RETURN.0 && composing => self.commit(""),
             v if v == VK_SPACE.0 && composing => self.commit(" "),
             v if v == VK_BACK.0 && composing => {
@@ -1313,8 +1718,6 @@ impl App {
                 self.invalidate();
             }
             _ => {
-                // Control characters (Tab, Esc, Enter…) count as "not text".
-                let ch = key_char(ev.vk as u32, ev.scan).filter(|c| !c.is_control());
                 match (composing, ch) {
                     (true, Some(c)) => {
                         // 1–9 pick rows 1–9, and 0 the tenth.
@@ -1327,13 +1730,13 @@ impl App {
                         if self.composer.starts_new_word(c) {
                             // "amma-appa": insert "amma-", then go on with "a".
                             self.commit("");
-                            self.start_word(c);
+                            self.start_word(c, None);
                         } else {
                             self.composer.push(c);
                             self.after_edit();
                         }
                     }
-                    (false, Some(c)) if c.is_ascii_alphabetic() => self.start_word(c),
+                    (false, Some(c)) if c.is_ascii_alphabetic() => self.start_word(c, last),
                     // Mid-word Tab, arrows, Delete…: insert the word, then the key.
                     (true, None) => {
                         self.commit("");
@@ -1352,7 +1755,8 @@ impl App {
         if !self.config.remember_picks {
             return None;
         }
-        let word = self.learned.get(&self.composer.key()?)?;
+        let key = self.composer.key()?;
+        let word = (self.context_pick(&key)).or_else(|| self.learned.get(&key))?;
         options.words[..options.tamil]
             .iter()
             .position(|o| o == word)
@@ -1410,7 +1814,7 @@ impl App {
 fn toggle() {
     with_app(|a| {
         let on = !a.on;
-        a.set_mode(on);
+        a.choose_mode(on);
     });
 }
 
@@ -1614,6 +2018,8 @@ fn current_values() -> settings::Values {
         beam: config.beam,
         remember_picks: config.remember_picks,
         predict: config.predict,
+        reopen_words: config.reopen_words,
+        mode_per_app: config.mode_per_app,
         theme: config.theme,
         autostart,
         learned,
@@ -1656,7 +2062,7 @@ fn welcome_closed(start_typing: bool) {
             }
         }
         if start_typing {
-            a.set_mode(true);
+            a.choose_mode(true);
         }
     });
 }
@@ -1704,6 +2110,12 @@ fn apply_settings(v: &settings::Values) -> Result<(), String> {
         // whatever wasn't written is still marked as changed.
         a.learned_dirty |= a.learned.edit(&v.learned_changes);
         a.history_dirty |= a.history.forget(&v.forget);
+        for (key, _) in &v.learned_changes {
+            a.context_dirty |= a.context.forget_key(key);
+        }
+        for (key, word) in &v.forget {
+            a.context_dirty |= a.context.forget_word(key, word);
+        }
         a.save_words()
             .map_err(|e| format!("Couldn't save: {e:#}"))?;
 
@@ -1717,6 +2129,8 @@ fn apply_settings(v: &settings::Values) -> Result<(), String> {
         }
         new.remember_picks = v.remember_picks;
         new.predict = v.predict;
+        new.reopen_words = v.reopen_words;
+        new.mode_per_app = v.mode_per_app;
         new.theme = v.theme;
         new.save(&a.config_path)
             .map_err(|e| format!("Couldn't save the settings: {e:#}"))?;
@@ -1724,6 +2138,10 @@ fn apply_settings(v: &settings::Values) -> Result<(), String> {
             a.restart_engine(new.beam);
         }
         a.config = new;
+        if !a.config.mode_per_app {
+            a.apps.forget();
+        }
+        a.watch_foreground();
         let tip = tooltip(&a.config, a.on);
         a.tray.set_state(a.on, &tip);
         Ok(())
@@ -1733,7 +2151,7 @@ fn apply_settings(v: &settings::Values) -> Result<(), String> {
 
 fn quit() {
     let main = with_app(|a| {
-        a.set_mode(false);
+        a.set_mode(false, false);
         a.save_learned();
         a.cancel_convert(None);
         a.tray.remove();
@@ -1777,6 +2195,15 @@ unsafe extern "system" fn main_proc(
                     let _ = unsafe { KillTimer(Some(a.main), BADGE_TIMER) };
                 }
             });
+        }
+        WM_TIMER if wparam.0 == CARET_TIMER => {
+            with_app(|a| a.caret_timeout());
+        }
+        WM_TIMER if wparam.0 == REOPEN_TIMER => {
+            with_app(|a| a.give_up_reopening());
+        }
+        WM_APP_TARGET => {
+            with_app(|a| a.on_target());
         }
         WM_APP_FLUSH => flush(),
         WM_APP_PASTED => on_pasted(),
@@ -1909,7 +2336,7 @@ unsafe extern "system" fn keyboard_hook(code: i32, wparam: WPARAM, lparam: LPARA
 }
 
 /// Another window came to the foreground (click, Alt+Tab): usually drops the
-/// word (see `App::on_foreground`).
+/// word and may change the mode (see `App::on_foreground`).
 unsafe extern "system" fn foreground_changed(
     _hook: HWINEVENTHOOK,
     _event: u32,
@@ -1919,8 +2346,7 @@ unsafe extern "system" fn foreground_changed(
     _thread: u32,
     _time: u32,
 ) {
-    let main = with_app(|a| (!a.composer.is_empty() && hwnd != a.popup.hwnd).then_some(a.main));
-    if let Some(Some(main)) = main {
+    if let Some(main) = with_app(|a| a.main) {
         // SAFETY: posting to our own window; the handle travels as a value.
         let _ = unsafe {
             PostMessageW(

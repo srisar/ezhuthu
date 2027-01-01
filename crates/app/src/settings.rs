@@ -100,6 +100,8 @@ const ID_HISTORY_REMOVE: i32 = 46;
 const ID_HISTORY_CLEAR: i32 = 47;
 /// Section icons, drawn in the link colour.
 const ID_ICON: i32 = 48;
+const ID_REOPEN: i32 = 49;
+const ID_PER_APP: i32 = 50;
 /// Radio buttons for the presets, then "Custom".
 const ID_PRESET: i32 = 20;
 const ID_CUSTOM: i32 = ID_PRESET + PRESETS.len() as i32;
@@ -126,6 +128,7 @@ const ICON_APPEARANCE: char = '\u{E790}'; // palette
 const ICON_STARTUP: char = '\u{E7E8}'; // power
 const ICON_TAMIL_MODE: char = '\u{E8AB}'; // switch
 const ICON_CONVERT: char = '\u{E8AC}'; // rename
+const ICON_CORRECT: char = '\u{E750}'; // backspace
 const ICON_WORDS: char = '\u{E82D}'; // dictionary
 const ICON_HISTORY: char = '\u{E81C}'; // history
 const ICON_CREDITS: char = '\u{EB51}'; // heart
@@ -154,6 +157,8 @@ pub struct Values {
     pub beam: usize,
     pub remember_picks: bool,
     pub predict: bool,
+    pub reopen_words: bool,
+    pub mode_per_app: bool,
     pub theme: Theme,
     pub autostart: bool,
     /// The learned words as (romanized key, Tamil word), sorted by key.
@@ -673,19 +678,34 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
             (X + 282, custom_y + 2, 150, 18),
         )?);
 
-        shortcuts.extend(section(ICON_CONVERT, "Convert selection", 232)?);
+        let per_app_y = custom_y + 30;
+        shortcuts.push(child(
+            w!("BUTTON"),
+            "Remember Tamil mode for each app",
+            tab | WS_GROUP.0 | BS_AUTOCHECKBOX as u32,
+            none,
+            ID_PER_APP,
+            (X, per_app_y, 330, 22),
+        )?);
+        shortcuts.push(help(
+            "Going back to an app brings back the mode you last set in it.",
+            X + CHECK_TEXT,
+            per_app_y + 22,
+        )?);
+
+        shortcuts.extend(section(ICON_CONVERT, "Convert selection", 280)?);
         shortcuts.push(muted(
             "Select text typed in English letters in any app, then press this to",
-            (X, 258, 440, 18),
+            (X, 306, 440, 18),
         )?);
-        shortcuts.push(muted("turn it into Tamil.", (X, 276, 440, 18))?);
+        shortcuts.push(muted("turn it into Tamil.", (X, 324, 440, 18))?);
         shortcuts.push(child(
             w!("BUTTON"),
             "Shortcut",
             tab | WS_GROUP.0 | BS_AUTOCHECKBOX as u32,
             none,
             ID_CONVERT_ON,
-            (X, 302, 84, 22),
+            (X, 350, 84, 22),
         )?);
         let convert_on = !values.convert_hotkey.is_empty();
         let convert_text = if convert_on {
@@ -693,9 +713,24 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
         } else {
             Config::default().convert_hotkey
         };
-        let convert_box = key_box(&convert_text, ID_CONVERT_KEY, X + 92, 300)?;
+        let convert_box = key_box(&convert_text, ID_CONVERT_KEY, X + 92, 348)?;
         shortcuts.push(convert_box);
-        shortcuts.push(muted("click, then press keys", (X + 282, 304, 150, 18))?);
+        shortcuts.push(muted("click, then press keys", (X + 282, 352, 150, 18))?);
+
+        shortcuts.extend(section(ICON_CORRECT, "Correcting a word", 394)?);
+        shortcuts.push(child(
+            w!("BUTTON"),
+            "Backspace right after a word opens it again",
+            tab | WS_GROUP.0 | BS_AUTOCHECKBOX as u32,
+            none,
+            ID_REOPEN,
+            (X, 424, 330, 22),
+        )?);
+        shortcuts.push(help(
+            "Choose another suggestion or change the letters. Esc leaves it as it was.",
+            X + CHECK_TEXT,
+            446,
+        )?);
 
         // ------------------------------------------------------------------ Words
         let mut words = Vec::new();
@@ -970,6 +1005,8 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
         let check = |on: bool| if on { BST_CHECKED } else { BST_UNCHECKED };
         let _ = CheckDlgButton(hwnd, ID_REMEMBER, check(values.remember_picks));
         let _ = CheckDlgButton(hwnd, ID_PREDICT, check(values.predict));
+        let _ = CheckDlgButton(hwnd, ID_REOPEN, check(values.reopen_words));
+        let _ = CheckDlgButton(hwnd, ID_PER_APP, check(values.mode_per_app));
         let _ = CheckDlgButton(hwnd, ID_AUTOSTART, check(values.autostart));
         let _ = CheckDlgButton(hwnd, ID_CONVERT_ON, check(convert_on));
         let _ = EnableWindow(convert_box, convert_on);
@@ -1102,6 +1139,8 @@ fn read(
         beam,
         remember_picks: checked(hwnd, ID_REMEMBER),
         predict: checked(hwnd, ID_PREDICT),
+        reopen_words: checked(hwnd, ID_REOPEN),
+        mode_per_app: checked(hwnd, ID_PER_APP),
         theme: THEMES[selection(hwnd, ID_THEME).min(THEMES.len() - 1)].0,
         autostart: checked(hwnd, ID_AUTOSTART),
         learned: Vec::new(),
@@ -1981,6 +2020,8 @@ mod tests {
             beam: 5,
             remember_picks: true,
             predict: true,
+            reopen_words: true,
+            mode_per_app: true,
             theme: Theme::System,
             autostart: false,
             learned: vec![
@@ -2100,6 +2141,8 @@ mod tests {
             beam: 5,
             remember_picks: true,
             predict: true,
+            reopen_words: true,
+            mode_per_app: true,
             theme: Theme::System,
             autostart: false,
             learned: Vec::new(),
@@ -2271,6 +2314,8 @@ mod tests {
             beam: 5,
             remember_picks: true,
             predict: true,
+            reopen_words: true,
+            mode_per_app: true,
             theme: Theme::System,
             autostart: true,
             learned: vec![

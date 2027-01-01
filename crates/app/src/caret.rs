@@ -1,4 +1,4 @@
-//! Where to put the popup: under the target's text caret, else the mouse.
+//! Where to put the popup: under the text caret, else under the mouse.
 
 use windows::Win32::Foundation::{HWND, POINT, RECT};
 use windows::Win32::Graphics::Gdi::{
@@ -17,20 +17,21 @@ pub struct Anchor {
     pub above: i32,
 }
 
-pub fn find(target: HWND) -> Anchor {
-    caret_of(target).unwrap_or_else(|| {
-        let mut p = POINT::default();
-        // SAFETY: GetCursorPos writes one POINT.
-        let _ = unsafe { GetCursorPos(&mut p) };
-        Anchor {
-            x: p.x,
-            below: p.y + 20,
-            above: p.y - 4,
-        }
-    })
+/// Below the mouse pointer, when the caret can't be found.
+pub fn at_mouse() -> Anchor {
+    let mut p = POINT::default();
+    // SAFETY: GetCursorPos writes one POINT.
+    let _ = unsafe { GetCursorPos(&mut p) };
+    Anchor {
+        x: p.x,
+        below: p.y + 20,
+        above: p.y - 4,
+    }
 }
 
-fn caret_of(target: HWND) -> Option<Anchor> {
+/// The text caret of `target`, if Windows knows it. Many apps (browsers,
+/// VS Code, most newer ones) have to be asked instead: see `target`.
+pub fn of(target: HWND) -> Option<Anchor> {
     // SAFETY: plain queries on another thread's GUI state; GUITHREADINFO is
     // initialised with its size as the API requires.
     unsafe {
@@ -41,7 +42,6 @@ fn caret_of(target: HWND) -> Option<Anchor> {
         };
         GetGUIThreadInfo(tid, &mut gti).ok()?;
         let r = gti.rcCaret;
-        // Many apps (Chromium, Electron, XAML) report no caret.
         if gti.hwndCaret.0.is_null() || r.bottom <= r.top {
             return None;
         }

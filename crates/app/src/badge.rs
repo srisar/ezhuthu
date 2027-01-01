@@ -138,7 +138,7 @@ impl Badge {
 
     /// Shows the spinner near `target`'s caret.
     pub fn start(&mut self, target: HWND) {
-        let anchor = caret::find(target);
+        let anchor = caret::of(target).unwrap_or_else(caret::at_mouse);
         let dpi = caret::dpi_at(anchor);
         if dpi != self.dpi || self.working.is_empty() {
             self.dpi = dpi;

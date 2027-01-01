@@ -84,6 +84,7 @@ Ezhuthu lives in the tray. **Ctrl+Alt+T** turns Tamil mode on or off. The tray i
 | ← / →, Home / End | move within the word to fix a letter (Ctrl+← / → jump to its start or end) |
 | Delete | delete the letter after the cursor |
 | Backspace / Ctrl+Backspace | delete a letter / drop the word |
+| Backspace right after inserting a word | open that word again |
 | Esc | drop the word |
 | Tab | insert the completion shown dimmed, and a space (when there is one) |
 | any other key (Page Up, Ctrl+S…; Tab without a completion) | insert the word, then the key does its usual job |
@@ -91,6 +92,12 @@ Ezhuthu lives in the tray. **Ctrl+Alt+T** turns Tamil mode on or off. The tray i
 The last row is always the word exactly as you typed it, marked **EN**: press its number, or ↓ to it and Space.
 
 Ezhuthu remembers your choices. When you insert a suggestion other than the first, it comes first the next time you type that word, marked with a sparkle ✨. Pick the original first suggestion again to undo this. Only the words you picked are kept, in `%APPDATA%\ezhuthu\learned.tsv` on your PC. See, change, add or remove them on the **Words** tab in Settings, or turn learning off on General.
+
+Some spellings mean two words: `puli` can be புலி or புளி. When you pick another suggestion, Ezhuthu also remembers the word you typed just before it, so each one comes first where you use it. This is learned only from your picks. Only those word pairs are kept, in `%APPDATA%\ezhuthu\context.tsv`. Changing or removing a word on the **Words** tab, or removing it on the **History** tab, forgets its pairs too.
+
+Picked the wrong word? Press **Backspace** right after it. The word is selected in your app and its suggestions open again with the letters you typed: pick another, or go on deleting and typing letters. **Esc** leaves the word as it was. In apps that don't let Ezhuthu select the word, Backspace deletes a character as usual. Turn this off on Settings > Shortcuts.
+
+Each app keeps the Tamil mode you last set in it: turn it on in Word and off in VS Code, and it follows you as you switch. An app you haven't turned it on or off in goes on with the current mode. This lasts until Ezhuthu quits, and can be turned off on Settings > Shortcuts.
 
 After 3 letters, Ezhuthu may also offer a longer word. It shows dimmed at the right of the preview, next to a **Tab** key, and the letters still to type show dimmed after yours (`vanakk`*am*). Press **Tab** to insert it. The completion is never one of the numbered suggestions: those, and Space and Enter, always insert what you typed.
 
@@ -122,7 +129,9 @@ Right-click the tray icon and choose **Settings...** (launching Ezhuthu again wh
   - Start with Windows.
 - **Shortcuts** sets:
   - the Tamil mode shortcut (one of four presets, or any custom combination);
-  - the convert selection shortcut (or turns it off).
+  - whether each app keeps its own Tamil mode;
+  - the convert selection shortcut (or turns it off);
+  - whether Backspace right after a word opens it again.
 - **Words** lists the words Ezhuthu has learned, with a search box. Select one to change its Tamil spelling, choosing from the model's suggestions or pasting your own. Type a new word to add it, or remove words. Changes apply when you press OK.
 - **History** lists your typing history (the words behind completions): what you typed, the Tamil word, how often and when you last used it, with a search box. Remove words you don't want offered, or all of them; changes apply when you press OK. **Open file** shows `history.tsv` in Notepad.
 - **About** shows the version, the source code link and the credits.
