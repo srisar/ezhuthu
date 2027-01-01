@@ -25,6 +25,7 @@ mod learned;
 #[cfg(test)]
 mod live_test;
 mod popup;
+mod scintilla;
 mod settings;
 mod shape;
 mod target;

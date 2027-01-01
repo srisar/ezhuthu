@@ -100,7 +100,10 @@ const CARET_WAIT_MS: u32 = 150;
 /// Backspace waits this long for an app to select the last word, then just
 /// deletes a character.
 const REOPEN_TIMER: usize = 4;
-const REOPEN_WAIT_MS: u32 = 900;
+const REOPEN_WAIT_MS: u32 = 1300;
+/// After Tab, the focus may be in a password field before we hear of it: for
+/// this long, letters are passed on as they are.
+const TAB_SETTLE: Duration = Duration::from_millis(80);
 /// Give up on convert selection if the shortcut's keys are still held, or
 /// nothing reaches the clipboard, after this long.
 const RELEASE_TIMEOUT: Duration = Duration::from_secs(3);
@@ -166,6 +169,8 @@ struct App {
     reopened: Option<Inserted>,
     /// Asks the app being typed into, off this thread.
     target: Target,
+    /// When a Tab was last passed on to the app (see `TAB_SETTLE`).
+    tabbed: Option<Instant>,
     /// The popup waits for the answer to this question (the caret).
     placing: Option<u32>,
     apps: Apps,
@@ -395,6 +400,7 @@ pub fn run() -> Result<()> {
         reopening: None,
         reopened: None,
         target: Target::start(main, WM_APP_TARGET),
+        tabbed: None,
         placing: None,
         apps: Apps::default(),
         on: false,
@@ -1596,13 +1602,28 @@ impl App {
         false
     }
 
+    /// Whether a Tab is still on its way, or only just arrived.
+    fn focus_moving(&mut self) -> bool {
+        let Some(at) = self.tabbed else {
+            return false;
+        };
+        let moving = at.elapsed() < TAB_SETTLE || !self.outbox.is_empty() || self.waiting();
+        if !moving {
+            self.tabbed = None;
+        }
+        moving
+    }
+
     /// Handles one key, pressed now or held: true if it is ours, false if
     /// the app should get it.
     fn on_key(&mut self, ev: KeyEvent, pressed: Pressed) -> bool {
         if !ev.down {
             return self.swallowed.remove(&ev.vk);
         }
-        let ours = self.on_key_down(ev, pressed);
+        let ours = !self.focus_moving() && self.on_key_down(ev, pressed);
+        if ev.vk == VK_TAB.0 && !ours {
+            self.tabbed = Some(Instant::now());
+        }
         if ours {
             self.swallowed.insert(ev.vk);
         } else {

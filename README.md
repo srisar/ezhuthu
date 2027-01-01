@@ -95,7 +95,7 @@ Ezhuthu remembers your choices. When you insert a suggestion other than the firs
 
 Some spellings mean two words: `puli` can be புலி or புளி. When you pick another suggestion, Ezhuthu also remembers the word you typed just before it, so each one comes first where you use it. This is learned only from your picks. Only those word pairs are kept, in `%APPDATA%\ezhuthu\context.tsv`. Changing or removing a word on the **Words** tab, or removing it on the **History** tab, forgets its pairs too, and removing all words on either tab forgets every pair.
 
-Picked the wrong word? Press **Backspace** right after it. The word is selected in your app and its suggestions open again with the letters you typed: pick another, or go on deleting and typing letters. **Esc** leaves the word as it was. In apps that don't let Ezhuthu select the word, Backspace deletes a character as usual. Turn this off on Settings > Shortcuts.
+Picked the wrong word? Press **Backspace** right after it. The word is selected in your app and its suggestions open again with the letters you typed: pick another, or go on deleting and typing letters. **Esc** leaves the word as it was. It works in browsers, Notepad++, Notepad3 and most apps with standard text boxes. In apps that don't let Ezhuthu select the word, Backspace deletes a character as usual. Turn this off on Settings > Shortcuts.
 
 Each app keeps the Tamil mode you last set in it: turn it on in Word and off in VS Code, and it follows you as you switch. An app you haven't turned it on or off in goes on with the current mode. This lasts until Ezhuthu quits, and can be turned off on Settings > Shortcuts.
 

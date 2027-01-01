@@ -6,6 +6,7 @@
 //! run on a thread of their own, never on the UI thread that serves the
 //! keyboard hook.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -29,11 +30,15 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::Interface;
 
 use crate::caret::Anchor;
+use crate::scintilla::Editor;
 
 /// An app that doesn't answer in this time is given up on.
 const ANSWER_TIMEOUT_MS: u32 = 300;
 /// How long inserted text may take to appear in the app.
 const SETTLE: Duration = Duration::from_millis(250);
+/// How long an app may take to offer its text at all: browsers and the like
+/// only prepare it when first asked.
+const WARM_UP: Duration = Duration::from_millis(800);
 const RETRY: Duration = Duration::from_millis(30);
 /// How far up from the focused element to look for its text.
 const MAX_PARENTS: usize = 30;
@@ -77,6 +82,7 @@ impl Target {
                 // SAFETY: COM is initialised for this thread only.
                 let _ = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
                 let mut automation = None;
+                let mut silent = HashSet::new();
                 while let Ok((id, hwnd, question)) = queue.recv() {
                     let wanted = || newest.load(Ordering::SeqCst) == id;
                     if !wanted() {
@@ -86,7 +92,7 @@ impl Target {
                     let answer = match question {
                         Question::Caret => Answer::Caret(find_caret(hwnd, &mut automation)),
                         Question::Select(text) => {
-                            select_before_caret(hwnd, &text, &mut automation, wanted)
+                            select_before_caret(hwnd, &text, &mut automation, &mut silent, wanted)
                         }
                     };
                     if results.send((id, answer)).is_err() {
@@ -177,20 +183,26 @@ fn is_caret(r: &RECT, window: &RECT) -> bool {
         && r.top < window.bottom
 }
 
+/// The control with the focus in `hwnd` (or itself, if it doesn't say).
+fn focused(hwnd: HWND) -> Option<HWND> {
+    let mut info = GUITHREADINFO {
+        cbSize: size_of::<GUITHREADINFO>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: plain queries; `info` has its size set as the API requires.
+    unsafe { GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut info) }.ok()?;
+    Some(if info.hwndFocus.0.is_null() {
+        hwnd
+    } else {
+        info.hwndFocus
+    })
+}
+
 fn accessible_caret(hwnd: HWND) -> Option<RECT> {
     // SAFETY: standard MSAA calls; the interface pointer is taken over by
     // `acc`, which releases it.
     unsafe {
-        let mut info = GUITHREADINFO {
-            cbSize: size_of::<GUITHREADINFO>() as u32,
-            ..Default::default()
-        };
-        GetGUIThreadInfo(GetWindowThreadProcessId(hwnd, None), &mut info).ok()?;
-        let focus = if info.hwndFocus.0.is_null() {
-            hwnd
-        } else {
-            info.hwndFocus
-        };
+        let focus = focused(hwnd)?;
         let mut acc: Option<IAccessible> = None;
         AccessibleObjectFromWindow(
             focus,
@@ -290,20 +302,37 @@ fn select_before_caret(
     hwnd: HWND,
     text: &str,
     kept: &mut Option<IUIAutomation2>,
+    silent: &mut HashSet<HwndValue>,
     wanted: impl Fn() -> bool,
 ) -> Answer {
+    if let Some(editor) = focused(hwnd).and_then(Editor::at) {
+        return select_in(&editor, text, wanted);
+    }
     let Some(automation) = automation(kept) else {
         return Answer::NotSelected;
     };
     let start = Instant::now();
     let range = loop {
-        match range_before_caret(automation, text) {
-            _ if !wanted() => return Answer::NotSelected,
-            Some(range) => break range,
-            None if start.elapsed() > SETTLE => return Answer::NotSelected,
-            None => std::thread::sleep(RETRY),
+        let found = range_before_caret(automation, text);
+        if !wanted() {
+            return Answer::NotSelected;
         }
+        // A window that never offered its text isn't waited for again.
+        let patience = match found {
+            Ok(range) => break range,
+            Err(Missing::Text) => SETTLE,
+            Err(Missing::Interface) if silent.contains(&(hwnd.0 as isize)) => Duration::ZERO,
+            Err(Missing::Interface) => WARM_UP,
+        };
+        if start.elapsed() > patience {
+            if matches!(found, Err(Missing::Interface)) {
+                silent.insert(hwnd.0 as isize);
+            }
+            return Answer::NotSelected;
+        }
+        std::thread::sleep(RETRY);
     };
+    silent.remove(&(hwnd.0 as isize));
     // What counts is the selection afterwards: browsers may select the text
     // and still report that they took too long.
     // SAFETY: a call on an object we hold.
@@ -321,6 +350,31 @@ fn select_before_caret(
             .map(anchor)
     });
     Answer::Selected(place)
+}
+
+/// As `select_before_caret`, in a Scintilla editor.
+fn select_in(editor: &Editor, text: &str, wanted: impl Fn() -> bool) -> Answer {
+    let asked = Instant::now();
+    loop {
+        let found = editor.before_caret(text);
+        match found {
+            _ if !wanted() => return Answer::NotSelected,
+            Some(start) if editor.select(start, text.len()) => {
+                return Answer::Selected(editor.place(start));
+            }
+            Some(_) => return Answer::NotSelected,
+            None if asked.elapsed() > SETTLE => return Answer::NotSelected,
+            None => std::thread::sleep(RETRY),
+        }
+    }
+}
+
+/// Why the text right before the caret can't be selected.
+enum Missing {
+    /// The app doesn't offer its text (yet).
+    Interface,
+    /// There is other text before the caret (or the word isn't there yet).
+    Text,
 }
 
 /// The focused control's selection (empty at the caret when nothing is
@@ -349,29 +403,34 @@ fn is_selected(automation: &IUIAutomation2, text: &str) -> bool {
     selection(automation).and_then(|r| text_of(&r)).as_deref() == Some(text)
 }
 
-fn range_before_caret(automation: &IUIAutomation2, text: &str) -> Option<IUIAutomationTextRange> {
-    let range = selection(automation)?;
-    // SAFETY: standard UI Automation calls on objects we hold.
+fn range_before_caret(
+    automation: &IUIAutomation2,
+    text: &str,
+) -> Result<IUIAutomationTextRange, Missing> {
+    let range = selection(automation).ok_or(Missing::Interface)?;
+    move_start_before(&range, text).ok_or(Missing::Text)?;
+    Ok(range)
+}
+
+/// Extends `range`, empty at the caret, back over `text` if that is what is
+/// there.
+fn move_start_before(range: &IUIAutomationTextRange, text: &str) -> Option<()> {
+    let (start, end) = (TextPatternRangeEndpoint_Start, TextPatternRangeEndpoint_End);
+    // SAFETY: standard UI Automation calls on an object we hold.
     unsafe {
-        let length = range.CompareEndpoints(
-            TextPatternRangeEndpoint_Start,
-            &range,
-            TextPatternRangeEndpoint_End,
-        );
-        if length.ok()? != 0 {
+        if range.CompareEndpoints(start, range, end).ok()? != 0 {
             return None;
         }
         // A "character" may be a letter with its vowel sign, so this may go
         // back too far; then come forward until just `text` is left.
         let chars = text.chars().count() as i32;
-        let start = TextPatternRangeEndpoint_Start;
         range
             .MoveEndpointByUnit(start, TextUnit_Character, -chars)
             .ok()?;
         for _ in 0..=chars {
-            let got = text_of(&range)?;
+            let got = text_of(range)?;
             if got == text {
-                return Some(range);
+                return Some(());
             }
             if !got.ends_with(text) {
                 return None;
@@ -455,14 +514,15 @@ mod tests {
         still_in_front();
         let text = std::env::var("EZHUTHU_TEXT").unwrap_or("அம்மா ".into());
         let t = Instant::now();
-        let other = select_before_caret(hwnd, "வேறு ", &mut kept, || true);
+        let other = select_before_caret(hwnd, "வேறு ", &mut kept, &mut HashSet::new(), || true);
         let other = matches!(other, Answer::Selected(_));
         println!("selects other text: {other} in {:?}", t.elapsed());
         let t = Instant::now();
-        let selected = match select_before_caret(hwnd, &text, &mut kept, || true) {
-            Answer::Selected(place) => format!("yes, at {place:?}"),
-            _ => "no".into(),
-        };
+        let selected =
+            match select_before_caret(hwnd, &text, &mut kept, &mut HashSet::new(), || true) {
+                Answer::Selected(place) => format!("yes, at {place:?}"),
+                _ => "no".into(),
+            };
         println!("selects {text:?}: {selected} in {:?}", t.elapsed());
         std::thread::sleep(Duration::from_millis(400));
         still_in_front();
