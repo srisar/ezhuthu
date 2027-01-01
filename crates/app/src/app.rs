@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use anyhow::Result;
+use anyhow::{Context, Result};
 use ezhuthu_xlit::Transliterator;
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{BeginPaint, EndPaint, InvalidateRect, PAINTSTRUCT};
@@ -59,7 +59,7 @@ use crate::engine::{COMPLETE_FROM, Engine, Event, suggest};
 use crate::focus;
 use crate::history::History;
 use crate::hotkey::{Hotkey, MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
-use crate::insert::{self, Out, SavedClipboard};
+use crate::insert::{self, Delivered, Out, Paster, SavedClipboard};
 use crate::learned::Learned;
 use crate::popup::{Popup, View};
 use crate::settings;
@@ -78,6 +78,8 @@ pub const WM_APP_SETTINGS: u32 = WM_APP + 6;
 const WM_APP_SAVE_LEARNED: u32 = WM_APP + 7;
 /// The convert-selection shortcut, caught by the hook in Tamil mode.
 const WM_APP_CONVERT: u32 = WM_APP + 8;
+/// The paste thread finished a batch.
+const WM_APP_PASTED: u32 = WM_APP + 9;
 const CONVERT_HOTKEY_ID: i32 = 2;
 /// Polls convert selection's waits (keys released, clipboard changed).
 const CONVERT_TIMER: usize = 1;
@@ -101,6 +103,8 @@ const MAX_CACHE: usize = 2000;
 /// Give up waiting for our injected events after this long (e.g. UIPI
 /// silently dropped them), so real keys are never held back for good.
 const IN_FLIGHT_TIMEOUT: Duration = Duration::from_millis(500);
+/// Added for each paste to get through first (it waits for the target).
+const PASTE_TIMEOUT: Duration = Duration::from_millis(300);
 
 enum Status {
     Loading,
@@ -150,6 +154,10 @@ struct App {
     /// Our injected events that haven't come back through the hook yet.
     in_flight: usize,
     in_flight_since: Instant,
+    in_flight_timeout: Duration,
+    /// Delivers pasted text off this thread, and its batches not done yet.
+    paster: Paster,
+    pasting: usize,
     /// One-off message shown in the hint line until the next key.
     flash: Option<String>,
     convert_hotkey: Option<Hotkey>,
@@ -180,14 +188,10 @@ fn process_of(hwnd: HWND) -> u32 {
 struct Options {
     words: Vec<String>,
     tamil: usize,
-    /// When the first row is the completion's: the whole word, and the text
-    /// it is shown going on from (the row, or the first suggestion when the
-    /// word was put in as a row of its own).
-    completion: Option<(String, String)>,
 }
 
-/// The whole word the current letters may complete to (shown dimmed after
-/// them; Tab inserts it).
+/// The whole word the current letters may complete to (shown dimmed, apart
+/// from the suggestions; only Tab inserts it).
 #[derive(Debug, Clone, PartialEq)]
 struct Completion {
     word: String,
@@ -204,13 +208,6 @@ impl Options {
     fn is_empty(&self) -> bool {
         self.words.is_empty()
     }
-}
-
-/// Whether `word` goes on from the suggestion `row` (starts with it, a final
-/// pulli dropped, and is longer).
-fn goes_on_from(word: &str, row: &str) -> bool {
-    let stem = row.strip_suffix('\u{0BCD}').unwrap_or(row);
-    word.len() > stem.len() && word.starts_with(stem)
 }
 
 /// A convert selection in progress, in `target` (the window it started in;
@@ -257,7 +254,19 @@ pub fn run() -> Result<()> {
     let config_path = Config::path()?;
     let (config, config_error) = match Config::load_or_create(&config_path) {
         Ok(c) => (c, None),
-        Err(e) => (Config::default(), Some(format!("{e:#}"))),
+        Err(e) => {
+            // Saving settings replaces the file, so keep the user's. No tour
+            // either: it isn't their first run, and closing it saves.
+            let kept = match Config::keep_unreadable(&config_path) {
+                Ok(copy) => format!("\nYour file is kept as {}.", copy.display()),
+                Err(_) => String::new(),
+            };
+            let defaults = Config {
+                welcome_shown: true,
+                ..Config::default()
+            };
+            (defaults, Some(format!("{e:#}{kept}")))
+        }
     };
 
     let main = create_main_window()?;
@@ -326,6 +335,9 @@ pub fn run() -> Result<()> {
         flush_posted: false,
         in_flight: 0,
         in_flight_since: Instant::now(),
+        in_flight_timeout: IN_FLIGHT_TIMEOUT,
+        paster: Paster::start(main, WM_APP_PASTED),
+        pasting: 0,
         flash: None,
         convert_hotkey: None,
         converting: None,
@@ -548,7 +560,8 @@ impl App {
                 let held = [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN]
                     .iter()
                     .any(|k| down(k.0));
-                if held {
+                // Nor while a paste still has its text on the clipboard.
+                if held || self.pasting > 0 {
                     if since.elapsed() < RELEASE_TIMEOUT {
                         self.converting = Some(Converting {
                             target,
@@ -830,8 +843,7 @@ impl App {
     }
 
     /// The Tamil candidates of `key` that fit, then the current word as typed.
-    /// With a completion, the suggestion it goes on from comes first (or
-    /// the completed word itself, when none does).
+    /// A completion is never among them: these are what the letters say.
     fn options(&self, key: Option<&str>) -> Options {
         let (Some(key), Some(tamil)) = (key, key.and_then(|k| self.cache.get(k))) else {
             return Options::default();
@@ -840,38 +852,16 @@ impl App {
         if self.config.remember_picks {
             self.learned.apply(key, &mut words);
         }
-        let mut completion = None;
-        if self.composer.key().as_deref() == Some(key)
-            && let Some(c) = self.completion()
-        {
-            let shown = match words.iter().position(|row| goes_on_from(&c.word, row)) {
-                Some(i) => {
-                    let row = words.remove(i);
-                    words.insert(0, row.clone());
-                    row
-                }
-                None => {
-                    let first = words.first().cloned().unwrap_or_default();
-                    words.insert(0, c.word.clone());
-                    first
-                }
-            };
-            completion = Some((c.word, shown));
-        }
         words.truncate(self.tamil_rows());
         let tamil = words.len();
         words.push(self.composer.core().to_string());
-        Options {
-            words,
-            tamil,
-            completion,
-        }
+        Options { words, tamil }
     }
 
     /// Records the word being inserted: a Tamil pick (not the English row)
-    /// may be learned, and goes into the typing history (for completions);
-    /// both are saved soon after.
-    fn learn(&mut self, options: &Options) {
+    /// may be learned, and goes into the typing history (for completions).
+    /// True if there is something to save.
+    fn learn(&mut self, options: &Options) -> bool {
         let selected = self.composer.selected();
         let chosen = if selected < options.len() {
             selected
@@ -879,10 +869,10 @@ impl App {
             0
         };
         let Some(key) = self.composer.key() else {
-            return;
+            return false;
         };
         let Some(word) = options.words.get(chosen) else {
-            return;
+            return false;
         };
         let mut changed = false;
         if self.config.remember_picks && chosen < options.tamil {
@@ -900,26 +890,33 @@ impl App {
             self.history_dirty = true;
             changed = true;
         }
-        if changed {
-            post(self.main, WM_APP_SAVE_LEARNED);
-        }
+        changed
     }
 
     /// Writes the learned words and the typing history if they changed
     /// (posted, so the file writes never happen inside the keyboard hook).
     fn save_learned(&mut self) {
-        if std::mem::take(&mut self.learned_dirty)
+        if let Err(e) = self.save_words() {
+            eprintln!("{e:#}");
+        }
+    }
+
+    /// As `save_learned`, reporting failure. What couldn't be written stays
+    /// marked as changed, so the next save tries again.
+    fn save_words(&mut self) -> Result<()> {
+        if self.learned_dirty
             && let Some(path) = &self.learned_path
-            && let Err(e) = self.learned.save(path)
         {
-            eprintln!("learned words not saved: {e:#}");
+            (self.learned.save(path)).context("the learned words weren't saved")?;
         }
-        if std::mem::take(&mut self.history_dirty)
+        self.learned_dirty = false;
+        if self.history_dirty
             && let Some(path) = &self.history_path
-            && let Err(e) = self.history.save(path)
         {
-            eprintln!("typing history not saved: {e:#}");
+            (self.history.save(path)).context("the typing history wasn't saved")?;
         }
+        self.history_dirty = false;
+        Ok(())
     }
 
     /// Once the current word's candidates are known, they are the ones on show.
@@ -967,19 +964,21 @@ impl App {
         })
     }
 
-    /// Inserts the completion plus `suffix` (Tab, or picking the first row,
-    /// which shows it), and remembers it.
+    /// Tab: inserts the completion plus `suffix`, and remembers it.
     fn complete_word(&mut self, suffix: &str) {
-        let (Some(completion), Some(key)) = (self.completion(), self.composer.key()) else {
+        let Some(completion) = self.completion() else {
             return;
         };
-        let letters = completion.letters.as_deref().unwrap_or(&key);
-        self.history.record(letters, &completion.word);
-        self.history_dirty = true;
-        post(self.main, WM_APP_SAVE_LEARNED);
+        // A dictionary completion's full spelling isn't known, and its first
+        // letters alone would look like a whole word in the history.
+        if let Some(letters) = &completion.letters {
+            self.history.record(letters, &completion.word);
+            self.history_dirty = true;
+        }
         let text = self.composer.render_word(&completion.word) + suffix;
         self.discard();
         self.emit(Out::Text(text));
+        post(self.main, WM_APP_SAVE_LEARNED);
     }
 
     /// Tamil suggestions shown per word (the beam, up to `MAX_ROWS`).
@@ -1129,15 +1128,14 @@ impl App {
         }
         self.ensure_candidates();
         let options = self.candidates();
-        // The first row shows the completed word: that is what goes in.
-        if options.completion.is_some() && self.composer.selected() == 0 {
-            self.complete_word(suffix);
-            return;
-        }
-        self.learn(&options);
+        let changed = self.learn(&options);
         let text = self.composer.render(Some(&options.words)) + suffix;
         self.discard();
         self.emit(Out::Text(text));
+        // After the text, so it isn't kept waiting for the files.
+        if changed {
+            post(self.main, WM_APP_SAVE_LEARNED);
+        }
     }
 
     fn pick(&mut self, index: usize) -> bool {
@@ -1160,7 +1158,7 @@ impl App {
 
     /// True while injected events are still travelling back through the hook.
     fn waiting(&mut self) -> bool {
-        if self.in_flight > 0 && self.in_flight_since.elapsed() > IN_FLIGHT_TIMEOUT {
+        if self.in_flight > 0 && self.in_flight_since.elapsed() > self.in_flight_timeout {
             self.in_flight = 0;
         }
         self.in_flight > 0
@@ -1323,7 +1321,14 @@ impl App {
                         let picked = c
                             .to_digit(10)
                             .is_some_and(|d| self.pick((d as usize + 9) % 10));
-                        if !picked {
+                        if picked {
+                            return true;
+                        }
+                        if self.composer.starts_new_word(c) {
+                            // "amma-appa": insert "amma-", then go on with "a".
+                            self.commit("");
+                            self.start_word(c);
+                        } else {
                             self.composer.push(c);
                             self.after_edit();
                         }
@@ -1391,11 +1396,7 @@ impl App {
                 .as_ref()
                 .map(|c| self.ghost_letters(c))
                 .unwrap_or_default(),
-            completion: candidates
-                .completion
-                .clone()
-                .map(|(word, shown)| (0, word, shown)),
-            can_complete: completion.is_some(),
+            completion: completion.map(|c| c.word),
             candidates: candidates.words,
             selected: self.composer.selected(),
             hint,
@@ -1430,8 +1431,15 @@ fn flush() {
         } else {
             0
         };
+        let pastes = insert::paste_count(&items, mode);
         a.in_flight += expected;
         a.in_flight_since = Instant::now();
+        a.in_flight_timeout = IN_FLIGHT_TIMEOUT + PASTE_TIMEOUT * (pastes + a.pasting) as u32;
+        if pastes > 0 {
+            a.pasting += 1;
+            a.paster.send(items, mode, expected);
+            return None;
+        }
         Some((items, mode, expected))
     })
     .flatten();
@@ -1440,24 +1448,45 @@ fn flush() {
     };
     let (injected, result) = insert::deliver(&items, mode);
     with_app(|a| {
-        // Events that were never sent will never come back.
-        a.in_flight = a
-            .in_flight
-            .saturating_sub(expected.saturating_sub(injected));
-        if a.in_flight == 0 && !a.outbox.is_empty() && !a.flush_posted {
-            a.flush_posted = true;
-            post(a.main, WM_APP_FLUSH);
+        a.delivered(Delivered {
+            expected,
+            injected,
+            result,
+        })
+    });
+}
+
+/// The paste thread finished some batches.
+fn on_pasted() {
+    with_app(|a| {
+        while let Ok(batch) = a.paster.done.try_recv() {
+            a.pasting = a.pasting.saturating_sub(1);
+            a.delivered(batch);
         }
-        if let Err(e) = result {
-            let hint = if mode == InsertMode::Unicode {
+    });
+}
+
+impl App {
+    /// A batch of output was sent: stop waiting for events that weren't, go
+    /// on with the next batch and report an error.
+    fn delivered(&mut self, batch: Delivered) {
+        // Events that were never sent will never come back.
+        let missing = batch.expected.saturating_sub(batch.injected);
+        self.in_flight = self.in_flight.saturating_sub(missing);
+        if self.in_flight == 0 && !self.outbox.is_empty() && !self.flush_posted {
+            self.flush_posted = true;
+            post(self.main, WM_APP_FLUSH);
+        }
+        if let Err(e) = batch.result {
+            let hint = if self.config.insert_mode == InsertMode::Unicode {
                 "\nIf this app mishandles typed text, set insert_mode = \"clipboard\" in the settings."
             } else {
                 ""
             };
-            a.tray
+            self.tray
                 .notify("Couldn't insert the text", &format!("{e:#}{hint}"), true);
         }
-    });
+    }
 }
 
 fn on_engine_events() {
@@ -1588,6 +1617,7 @@ fn current_values() -> settings::Values {
         theme: config.theme,
         autostart,
         learned,
+        learned_changes: Vec::new(),
         history,
         forget: Vec::new(),
     }
@@ -1670,33 +1700,26 @@ fn apply_settings(v: &settings::Values) -> Result<(), String> {
         ezhuthu_install::set_autostart(v.autostart.then_some(exe.as_path()))
             .map_err(|e| format!("Couldn't change Start with Windows: {e:#}"))?;
 
+        // Applied again if a save fails and OK is pressed again: harmless, and
+        // whatever wasn't written is still marked as changed.
+        a.learned_dirty |= a.learned.edit(&v.learned_changes);
+        a.history_dirty |= a.history.forget(&v.forget);
+        a.save_words()
+            .map_err(|e| format!("Couldn't save: {e:#}"))?;
+
         let mut new = a.config.clone();
         new.hotkey = v.hotkey.clone();
         new.convert_hotkey = v.convert_hotkey.clone();
         new.insert_mode = v.insert_mode;
-        new.beam = v.beam;
+        // A higher number set in config.toml stays unless another is chosen.
+        if v.beam != settings::offered_beam(new.beam) {
+            new.beam = v.beam;
+        }
         new.remember_picks = v.remember_picks;
         new.predict = v.predict;
         new.theme = v.theme;
         new.save(&a.config_path)
             .map_err(|e| format!("Couldn't save the settings: {e:#}"))?;
-        if v.learned != a.learned.entries() {
-            a.learned.set(&v.learned);
-            if let Some(path) = &a.learned_path {
-                a.learned
-                    .save(path)
-                    .map_err(|e| format!("Couldn't save the learned words: {e:#}"))?;
-            }
-            a.learned_dirty = false;
-        }
-        if a.history.forget(&v.forget) {
-            if let Some(path) = &a.history_path {
-                a.history
-                    .save(path)
-                    .map_err(|e| format!("Couldn't save the typing history: {e:#}"))?;
-            }
-            a.history_dirty = false;
-        }
         if new.beam != a.config.beam {
             a.restart_engine(new.beam);
         }
@@ -1756,6 +1779,7 @@ unsafe extern "system" fn main_proc(
             });
         }
         WM_APP_FLUSH => flush(),
+        WM_APP_PASTED => on_pasted(),
         WM_APP_TRAY => on_tray((lparam.0 & 0xFFFF) as u32),
         WM_APP_ENGINE => on_engine_events(),
         // The installer asks a running copy to quit this way.

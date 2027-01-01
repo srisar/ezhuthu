@@ -51,10 +51,16 @@ fn main() -> Result<()> {
     // The single confident completion (what the popup shows): how often one
     // is offered from 3 letters on, and how often it is the right word.
     let (mut prefixes, mut offered, mut right) = (0usize, 0usize, 0usize);
+    // And on finished words, where any completion is a distraction.
+    let mut finished = Vec::new();
     for word in &words {
-        let Some(target) = xlit.transliterate(word)?.into_iter().next().map(|c| c.text) else {
+        let cands = xlit.transliterate(word)?;
+        let Some(target) = cands.first().map(|c| c.text.clone()) else {
             continue;
         };
+        if let Some(longer) = xlit.complete(&cands, MIN_SHARE) {
+            finished.push(format!("{word} ({target}) → {longer}"));
+        }
         let mut hit_at = None;
         for len in 3..word.len() {
             let prefix = &word[..len];
@@ -121,6 +127,14 @@ confident completion (share >= {MIN_SHARE}): offered at {offered} of {prefixes} 
         100.0 * offered as f64 / prefixes.max(1) as f64,
         100.0 * right as f64 / offered.max(1) as f64
     );
+    println!(
+        "completion offered on a finished word: {} of {}",
+        finished.len(),
+        words.len()
+    );
+    for f in &finished {
+        println!("  {f}");
+    }
     if !misses.is_empty() {
         println!("\nnever predicted ({}):", misses.len());
         for m in misses.iter().take(40) {

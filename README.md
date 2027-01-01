@@ -43,7 +43,7 @@ Ezhuthu is a free, open-source Tamil phonetic keyboard for Windows. Press a shor
 - **Suggestions at the cursor:** up to 9 Tamil candidates per word, ranked by how common each word is. Pick one with a number or the arrow keys.
 - **English when you need it:** the last suggestion is always the word exactly as you typed it, so a few English words don't need a mode switch.
 - **Learns your words:** pick a different suggestion once and it comes first next time.
-- **Completes words:** after 3 letters, the rest of the word you are probably typing shows dimmed, learned from your typing; Tab inserts it.
+- **Completes words:** after 3 letters, a longer word you use often shows dimmed beside your word; Tab inserts it. Space always inserts just what you typed.
 - **Convert selected text:** select romanized text you've already typed, press Ctrl+Alt+Shift+T, and it becomes Tamil.
 - **One shortcut:** Ctrl+Alt+T by default. Choose a preset or any combination in Settings.
 - **Private and offline:** no internet, no account. Password fields are never touched.
@@ -85,14 +85,16 @@ Ezhuthu lives in the tray. **Ctrl+Alt+T** turns Tamil mode on or off. The tray i
 | Delete | delete the letter after the cursor |
 | Backspace / Ctrl+Backspace | delete a letter / drop the word |
 | Esc | drop the word |
-| Tab | insert the completion shown dimmed, and a space (when there is one; Space and Enter do too while it is highlighted) |
+| Tab | insert the completion shown dimmed, and a space (when there is one) |
 | any other key (Page Up, Ctrl+S…; Tab without a completion) | insert the word, then the key does its usual job |
 
 The last row is always the word exactly as you typed it, marked **EN**: press its number, or ↓ to it and Space.
 
 Ezhuthu remembers your choices. When you insert a suggestion other than the first, it comes first the next time you type that word, marked with a sparkle ✨. Pick the original first suggestion again to undo this. Only the words you picked are kept, in `%APPDATA%\ezhuthu\learned.tsv` on your PC. See, change, add or remove them on the **Words** tab in Settings, or turn learning off on General.
 
-After 3 letters, Ezhuthu also completes the word. The rest of the word you're probably typing shows dimmed: after your letters in the input box (`vanakk`*am*), and on the first Tamil suggestion and the preview (வணக்க*ம்*). It changes to the best fit as you type. Press **Tab**, or Space or Enter while that first suggestion is highlighted, to insert the whole word; pick another row to insert just that. The completion is the word you've typed most (then most recently) for those letters; until you've typed one, it comes from the Tamil dictionary, but only when one word clearly stands out. Dictionary completions show in Tamil only, since the dictionary has no English spellings. The words you insert in Tamil mode are kept in `%APPDATA%\ezhuthu\history.tsv` on your PC for this; turn completion off on Settings > General, or see and remove words on the **History** tab.
+After 3 letters, Ezhuthu may also offer a longer word. It shows dimmed at the right of the preview, next to a **Tab** key, and the letters still to type show dimmed after yours (`vanakk`*am*). Press **Tab** to insert it. The completion is never one of the numbered suggestions: those, and Space and Enter, always insert what you typed.
+
+Completions are learned from your typing. A word is offered once you have inserted it twice, and only if you use it more often than the word you have typed so far, so `amma` isn't completed to அம்மாவுக்கு when அம்மா is the word you usually mean. Until you have such a word, the completion comes from the Tamil dictionary, but only when one word clearly stands out. The words you insert in Tamil mode are kept in `%APPDATA%\ezhuthu\history.tsv` on your PC for this; turn completion off on Settings > General, or see and remove words on the **History** tab.
 
 When no word is in progress, digits, punctuation, Enter, arrows and shortcuts type normally. Punctuation typed right after a word stays with it, so `amma,` gives அம்மா,. The popup never takes focus, so it also works over the Start menu search box.
 

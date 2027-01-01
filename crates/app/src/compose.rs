@@ -62,6 +62,17 @@ impl Composer {
         self.cursor += 1;
     }
 
+    /// Whether typing `c` starts another word: a letter right after the
+    /// punctuation that ended this one ("amma-" then "a"). Only one run of
+    /// letters is transliterated per word, so this one is inserted first.
+    pub fn starts_new_word(&self, c: char) -> bool {
+        let parts = split_word(&self.text);
+        c.is_ascii_alphabetic()
+            && !parts.core.is_empty()
+            && !parts.suffix.is_empty()
+            && self.cursor == self.text.chars().count()
+    }
+
     /// Backspace: removes the character before the cursor.
     pub fn pop(&mut self) {
         if self.cursor == 0 {
@@ -256,6 +267,19 @@ mod tests {
         assert_eq!(c.cursor(), 7, "the cursor stays within the word");
         c.delete();
         assert_eq!(c.text(), "vanakka", "delete at the end does nothing");
+    }
+
+    #[test]
+    fn a_letter_after_punctuation_starts_another_word() {
+        for joined in ["amma-", "amma/", "amma,", "(amma)"] {
+            assert!(typed(joined).starts_new_word('a'), "{joined}");
+        }
+        assert!(!typed("amma").starts_new_word('a'), "the same word goes on");
+        assert!(!typed("amma-").starts_new_word('-'), "more punctuation");
+        assert!(!Composer::default().starts_new_word('a'));
+        let mut c = typed("amma-");
+        c.move_cursor(-3);
+        assert!(!c.starts_new_word('a'), "editing inside the word");
     }
 
     #[test]

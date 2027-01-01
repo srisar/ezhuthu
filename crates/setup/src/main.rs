@@ -95,7 +95,12 @@ fn run(opts: &Options) -> Result<()> {
 
     let existing = install::installed_dir();
     let (dir, autostart) = if opts.silent {
-        (silent_dir(opts, existing.as_deref())?, opts.autostart)
+        // An update without --autostart keeps the user's choice.
+        let keep = existing.is_some() && install::autostart_enabled();
+        (
+            silent_dir(opts, existing.as_deref())?,
+            opts.autostart || keep,
+        )
     } else {
         let updating = existing.is_some();
         let initial = match &existing {
@@ -114,16 +119,30 @@ fn run(opts: &Options) -> Result<()> {
     };
     let exe = dir.join(install::EXE_NAME);
 
+    // Before closing the running app, so a refused folder leaves it alone.
+    install::check_install_dir(&dir)?;
+    let was_running = install::app_running();
     if !install::close_running_app(Duration::from_secs(5)) {
         bail!("Ezhuthu is running and didn't close; quit it from the tray and run setup again");
     }
-    install::check_install_dir(&dir)?;
-    ensure_writable(&dir)?;
-    install::secure_dir(&dir)?;
-    // Again, now that only this user can add files: anything that slipped in
-    // between the first check and the lock-down is caught here.
-    install::check_install_dir(&dir)?;
-    let bytes = write_files(&dir)?;
+    let bytes = match replace_files(&dir) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            // Go back to the copy that was running, but never start anything
+            // from a folder that fails the security checks.
+            let safe = |old: &PathBuf| {
+                install::secure_dir(old)
+                    .and_then(|()| install::check_install_dir(old))
+                    .is_ok()
+            };
+            if let Some(old) = existing.filter(|old| was_running && safe(old)) {
+                let _ = std::process::Command::new(old.join(install::EXE_NAME))
+                    .current_dir(&old)
+                    .spawn();
+            }
+            return Err(e);
+        }
+    };
     install::create_shortcut(
         &exe,
         &install::start_menu_shortcut()?,
@@ -174,21 +193,73 @@ pub(crate) fn ensure_writable(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Writes every embedded file under `dir`; returns the total size in bytes.
-/// Each file is written next to its target and then renamed over it, so an
-/// interrupted update never leaves a half-written file in place.
-fn write_files(dir: &Path) -> Result<u64> {
-    let mut total = 0;
-    for (name, bytes) in payload::FILES {
-        let path = dir.join(name);
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
+/// Locks the folder down to this user and installs the embedded files in it;
+/// returns their total size in bytes.
+fn replace_files(dir: &Path) -> Result<u64> {
+    ensure_writable(dir)?;
+    install::secure_dir(dir)?;
+    // Again, now that only this user can add files: anything that slipped in
+    // between the first check and the lock-down is caught here.
+    install::check_install_dir(dir)?;
+    write_files(dir, payload::FILES)
+}
+
+/// Writes `files` under `dir`; returns the total size in bytes. All of them
+/// are written next to their targets first and only then renamed over them,
+/// so a full disk or an interrupted update leaves the old files in place.
+fn write_files(dir: &Path, files: &[(&str, &[u8])]) -> Result<u64> {
+    let partial = |name: &str| dir.join(name).with_extension("partial");
+    let write = || -> Result<()> {
+        for (name, bytes) in files {
+            let tmp = partial(name);
+            if let Some(parent) = tmp.parent() {
+                std::fs::create_dir_all(parent)
+                    .with_context(|| format!("creating {}", parent.display()))?;
+            }
+            std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
         }
-        let tmp = path.with_extension("partial");
-        std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
-        std::fs::rename(&tmp, &path).with_context(|| format!("replacing {}", path.display()))?;
+        Ok(())
+    };
+    if let Err(e) = write() {
+        for (name, _) in files {
+            let _ = std::fs::remove_file(partial(name));
+        }
+        return Err(e);
+    }
+    let mut total = 0;
+    for (name, bytes) in files {
+        let path = dir.join(name);
+        std::fs::rename(partial(name), &path)
+            .with_context(|| format!("replacing {}", path.display()))?;
         total += bytes.len() as u64;
     }
     Ok(total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_failed_update_keeps_the_old_files() {
+        let dir = std::env::temp_dir().join(format!("ezhuthu-update-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("assets")).unwrap();
+        let files: [(&str, &[u8]); 2] = [("app.exe", b"new app"), ("assets/model.onnx", b"new")];
+        std::fs::write(dir.join("app.exe"), b"old").unwrap();
+        // A folder where the second file is to be written makes that fail.
+        let blocker = dir.join("assets/model.partial");
+        std::fs::create_dir(&blocker).unwrap();
+        assert!(write_files(&dir, &files).is_err());
+        assert_eq!(std::fs::read(dir.join("app.exe")).unwrap(), b"old");
+        assert!(!dir.join("app.partial").exists(), "nothing left behind");
+
+        std::fs::remove_dir(&blocker).unwrap();
+        assert_eq!(write_files(&dir, &files).unwrap(), 10);
+        assert_eq!(std::fs::read(dir.join("app.exe")).unwrap(), b"new app");
+        assert_eq!(
+            std::fs::read(dir.join("assets/model.onnx")).unwrap(),
+            b"new"
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }

@@ -18,9 +18,10 @@ use windows::Win32::Graphics::Dwm::{
     DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE, DWMWCP_ROUND, DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DT_CENTER, DT_LEFT,
-    DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, FW_NORMAL, FW_SEMIBOLD, GetDC,
-    GetTextMetricsW, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC, SelectObject, TEXTMETRICW,
+    CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, CreateFontW, DEFAULT_CHARSET, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_RIGHT, DT_SINGLELINE, DT_VCENTER, DeleteObject, FW_NORMAL,
+    FW_SEMIBOLD, GetDC, GetTextMetricsW, HDC, HFONT, HGDIOBJ, OUT_DEFAULT_PRECIS, ReleaseDC,
+    SelectObject, TEXTMETRICW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_DROPSHADOW, CreateWindowExW, IDC_ARROW, LoadCursorW, RegisterClassExW, WNDCLASSEXW, WNDPROC,
@@ -44,11 +45,9 @@ pub struct View {
     pub learned: Option<usize>,
     /// The rest of the word as once typed, dimmed after the caret (empty: none).
     pub ghost: String,
-    /// The row being completed, the whole word, and the text it is shown
-    /// going on from (the rest is dimmed; in the preview too when selected).
-    pub completion: Option<(usize, String, String)>,
-    /// Tab inserts a completion (the key tips say so).
-    pub can_complete: bool,
+    /// The whole word Tab inserts, shown dimmed beside the preview. It is
+    /// kept apart from the suggestions: those are always what was typed.
+    pub completion: Option<String>,
     pub selected: usize,
     /// A status line (loading, errors); empty shows the key tips instead.
     pub hint: String,
@@ -445,17 +444,30 @@ impl Popup {
             }
         }
 
-        // The Tamil preview of the chosen suggestion, with the completion's
-        // rest dimmed when that's the suggestion being completed.
-        match &view.completion {
-            Some((row, word, from))
-                if *row == view.selected && view.candidates.get(*row) == Some(&view.preview) =>
-            {
-                completed(&mut cv, f.tamil, l.preview, word, from, (p.text, p.muted));
-            }
-            _ => {
-                text_tail(&mut cv, f.tamil, &view.preview, l.preview, p.text);
-            }
+        // The Tamil preview of the chosen suggestion, and at the right the
+        // whole word Tab would insert instead, dimmed.
+        let mut preview = l.preview;
+        if let Some(word) = &view.completion {
+            let gap = scale(8, self.dpi);
+            let chip_w = self.chip(&mut cv, "Tab", l.preview);
+            let right = l.preview.right - chip_w - gap;
+            // If they don't both fit, just the completion: the chosen
+            // suggestion is in the list below too.
+            let room = right - l.preview.left - gap * 2;
+            let word_w = cv.measure(f.cand, word).0;
+            let preview_w = cv.measure(f.tamil, &view.preview).0;
+            let both = preview_w + word_w <= room;
+            preview.right = l.preview.left + if both { preview_w } else { 0 };
+            let word_box = RECT {
+                left: (right - word_w).max(l.preview.left),
+                right,
+                ..l.preview
+            };
+            let format = DT_LEFT | DT_END_ELLIPSIS | one_line;
+            cv.text(f.cand, word, word_box, p.muted, format);
+        }
+        if preview.right > preview.left {
+            text_tail(&mut cv, f.tamil, &view.preview, preview, p.text);
         }
         let (sx, sy, sw, _) = fr(&l.sep);
         cv.round_rect(sx, sy, sw, s(1).max(1.0), 0.0, p.separator, 1.0);
@@ -489,41 +501,17 @@ impl Popup {
                 right: row.right - scale(8, self.dpi),
                 ..*row
             };
-            // A chip at the right edge: "EN" on the English row, "Tab" on the
-            // suggestion being completed.
-            let chip = |cv: &mut Canvas, text: &str| -> f32 {
-                let tw = cv.measure(f.small, text).0 as f32;
-                let (cw, ch) = (tw + s(12), s(16));
-                let cx = rx + rw - s(10) - cw;
-                let cy = ry + (rh - ch) / 2.0;
-                cv.round_rect(cx, cy, cw, ch, ch / 2.0, p.key, 1.0);
-                let r = RECT {
-                    left: cx as i32,
-                    top: cy as i32,
-                    right: (cx + cw) as i32,
-                    bottom: (cy + ch) as i32,
-                };
-                cv.text(f.small, text, r, p.key_text, DT_CENTER | one_line);
-                cw + s(6)
-            };
-            let mut used_right = 0.0;
-            match &view.completion {
-                Some((done_row, done, from)) if *done_row == i => {
-                    used_right = chip(&mut cv, "Tab");
-                    let room = RECT {
-                        right: body.right - used_right as i32,
-                        ..body
-                    };
-                    completed(&mut cv, f.cand, room, done, from, (p.text, p.muted));
-                }
-                _ => cv.text(f.cand, word, body, p.text, DT_LEFT | one_line),
-            }
+            cv.text(f.cand, word, body, p.text, DT_LEFT | one_line);
             if view.english == Some(i) {
-                chip(&mut cv, "EN");
+                let inner = RECT {
+                    right: row.right - scale(10, self.dpi),
+                    ..*row
+                };
+                self.chip(&mut cv, "EN", inner);
             }
             if view.learned == Some(i) {
                 // A sparkle: a big four-pointed star and a small one above it.
-                let (cx, cy) = (rx + rw - s(18) - used_right, ry + rh / 2.0 + s(1));
+                let (cx, cy) = (rx + rw - s(18), ry + rh / 2.0 + s(1));
                 cv.star(cx, cy, s(6), ORANGE, 1.0);
                 cv.star(cx + s(7), cy - s(6), s(3), ORANGE, 1.0);
             }
@@ -531,13 +519,42 @@ impl Popup {
 
         // Key tips, or a status line.
         if view.hint.is_empty() {
-            self.key_tips(&mut cv, l.hint, view.can_complete);
+            self.key_tips(&mut cv, l.hint, view.completion.is_some());
         } else {
             let color = if view.warn { p.warning } else { p.muted };
             cv.text(f.small, &view.hint, l.hint, color, DT_CENTER | one_line);
         }
 
         cv.blit(hdc);
+    }
+
+    /// A small key-cap pill with `text` at the right edge of `r`; returns its
+    /// width.
+    fn chip(&self, cv: &mut Canvas, text: &str, r: RECT) -> i32 {
+        let (f, p) = (&self.fonts, &self.palette);
+        let (w, h) = (
+            cv.measure(f.small, text).0 + scale(12, self.dpi),
+            scale(16, self.dpi),
+        );
+        let (x, y) = (r.right - w, r.top + (r.bottom - r.top - h) / 2);
+        cv.round_rect(
+            x as f32,
+            y as f32,
+            w as f32,
+            h as f32,
+            h as f32 / 2.0,
+            p.key,
+            1.0,
+        );
+        let pill = RECT {
+            left: x,
+            top: y,
+            right: r.right,
+            bottom: y + h,
+        };
+        let format = DT_CENTER | DT_SINGLELINE | DT_VCENTER;
+        cv.text(f.small, text, pill, p.key_text, format);
+        w
     }
 
     /// "↑↓ choose  Space insert  Esc cancel" (or "Tab complete" first when a
@@ -596,30 +613,6 @@ impl Popup {
     }
 }
 
-/// Draws `word`, which goes on from `shown` (a suggestion), as `shown`'s
-/// part in `colors.0` and the rest in `colors.1` (dimmed). The split falls
-/// where a letter is whole, so no vowel sign or pulli is cut off from it.
-fn completed(cv: &mut Canvas, font: HFONT, r: RECT, word: &str, shown: &str, colors: (Rgb, Rgb)) {
-    let is_mark = |c: char| matches!(c, '\u{0B82}' | '\u{0BBE}'..='\u{0BCD}' | '\u{0BD7}');
-    let stem = shown.strip_suffix('\u{0BCD}').unwrap_or(shown);
-    let mut split = if word.starts_with(stem) {
-        stem.len()
-    } else {
-        0
-    };
-    while split > 0 && word[split..].chars().next().is_some_and(is_mark) {
-        split = word[..split].char_indices().last().map_or(0, |(i, _)| i);
-    }
-    let (head, rest) = word.split_at(split);
-    let one_line = DT_SINGLELINE | DT_VCENTER;
-    cv.text(font, head, r, colors.0, DT_LEFT | one_line);
-    let rest_box = RECT {
-        left: r.left + cv.measure(font, head).0,
-        ..r
-    };
-    cv.text(font, rest, rest_box, colors.1, DT_LEFT | one_line);
-}
-
 /// Draws `s` left-aligned in `r`, or right-aligned when too long so the end
 /// (where the user is typing) stays visible. Returns the x where it ends.
 fn text_tail(cv: &mut Canvas, font: HFONT, s: &str, r: RECT, color: Rgb) -> i32 {
@@ -655,7 +648,6 @@ mod tests {
             learned: None,
             ghost: String::new(),
             completion: None,
-            can_complete: false,
             selected: 0,
             hint: String::new(),
             warn: false,
@@ -686,13 +678,20 @@ mod tests {
             &["வணக்க்", "வனக்க்", "வனக்", "வானக்க்", "வனாக்க்", "vanakk"],
         );
         complete.ghost = "am".into();
-        complete.completion = Some((0, "வணக்கம்".into(), "வணக்க்".into()));
-        complete.can_complete = true;
+        complete.completion = Some("வணக்கம்".into());
+        // A long word and its completion have to share the line.
+        let mut long = view(
+            "thozhilnutpam",
+            "தொழில்நுட்பம்",
+            &["தொழில்நுட்பம்", "தொழில்னுட்பம்", "thozhilnutpam"],
+        );
+        long.completion = Some("தொழில்நுட்பத்திற்காகவும்".into());
         let samples = [
             (false, "light", &v),
             (true, "dark", &v),
             (false, "complete-light", &complete),
             (true, "complete-dark", &complete),
+            (true, "complete-long", &long),
         ];
         for (dark, name, v) in samples {
             popup.set_list(v.candidates.len());
@@ -764,6 +763,7 @@ mod tests {
             popup.paint(dc, &view("amma", "அம்மா", &["அம்மா", "ஆம்மா", "amma"]));
             let mut learned = view("amma", "அம்மா", &["அம்மா", "ஆம்மா", "amma"]);
             learned.learned = Some(0);
+            learned.completion = Some("அம்மாவுக்கு".into());
             popup.paint(dc, &learned);
             let mut status = view("amma", "", &[]);
             status.hint = "Loading the model…".into();

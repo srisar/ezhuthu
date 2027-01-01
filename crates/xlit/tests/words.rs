@@ -96,3 +96,20 @@ fn rejects_input_without_latin_letters() {
     assert!(xlit().transliterate("123 !?").is_err());
     assert!(xlit().transliterate("தமிழ்").is_err());
 }
+
+/// A dictionary completion goes on from the first suggestion, never from a
+/// less likely reading: "kadal" (கடல்) used to offer காடல்குடி.
+#[test]
+fn completions_go_on_from_the_first_suggestion() {
+    for word in ["kadal", "kaadhal", "naalai", "uppu", "kattil", "thottam"] {
+        let cands = xlit().transliterate(word).unwrap();
+        let stem = cands[0].text.trim_end_matches('\u{0BCD}');
+        if let Some(whole) = xlit().complete(&cands, 0.5) {
+            assert!(
+                whole.starts_with(stem),
+                "{word} ({}) completed to {whole}",
+                cands[0].text
+            );
+        }
+    }
+}

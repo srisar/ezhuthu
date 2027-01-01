@@ -17,6 +17,9 @@ use crate::learned;
 
 /// Words kept at most; the least used make room for new ones.
 const MAX_WORDS: usize = 20_000;
+/// A word is offered as a completion once it was inserted this many times:
+/// one use may be a slip or a one-off.
+const LEARNED_AFTER: u32 = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 struct Use {
@@ -117,13 +120,24 @@ impl History {
 
     /// The word to complete `typed` to: the best word once inserted for
     /// letters that start with `typed` and go on past it (most used, then
-    /// most recent), as (those letters, the word).
+    /// most recent), as (those letters, the word). Only a word used
+    /// `LEARNED_AFTER` times, and more often than `typed` itself was typed
+    /// as a whole word: else that is the word meant.
     pub fn complete(&self, typed: &str) -> Option<(&str, &str)> {
-        self.words
-            .iter()
-            .filter(|((key, _), _)| key.len() > typed.len() && key.starts_with(typed))
-            .max_by_key(|(_, used)| (used.count, used.last))
-            .map(|((key, word), _)| (key.as_str(), word.as_str()))
+        let mut whole = 0;
+        let mut best: Option<(&(String, String), &Use)> = None;
+        for (entry, used) in &self.words {
+            let key = &entry.0;
+            if key == typed {
+                whole = whole.max(used.count);
+            } else if key.starts_with(typed)
+                && best.is_none_or(|(_, b)| (used.count, used.last) > (b.count, b.last))
+            {
+                best = Some((entry, used));
+            }
+        }
+        let ((key, word), used) = best?;
+        (used.count >= LEARNED_AFTER && used.count > whole).then_some((key, word))
     }
 
     /// Every word, most used first, then most recent.
@@ -191,14 +205,43 @@ mod tests {
     fn completes_to_words_typed_before_most_used_first() {
         let mut h = History::default();
         h.record_at("natchathiram", "நட்சத்திரம்", 10);
+        h.record_at("natchathiram", "நட்சத்திரம்", 11);
         h.record_at("natpu", "நட்பு", 20);
+        h.record_at("natpu", "நட்பு", 25);
         h.record_at("natpu", "நட்பு", 30);
         h.record_at("amma", "அம்மா", 40);
+        h.record_at("amma", "அம்மா", 41);
         assert_eq!(h.complete("nat"), Some(("natpu", "நட்பு")));
         assert_eq!(h.complete("natc"), Some(("natchathiram", "நட்சத்திரம்")));
         // only words that go on past the letters typed
         assert_eq!(h.complete("amma"), None);
         assert_eq!(h.complete("xyz"), None);
+    }
+
+    #[test]
+    fn a_word_used_once_is_not_offered() {
+        let mut h = History::default();
+        h.record_at("ammavukku", "அம்மாவுக்கு", 10);
+        assert_eq!(h.complete("amma"), None);
+        h.record_at("ammavukku", "அம்மாவுக்கு", 20);
+        assert_eq!(h.complete("amma"), Some(("ammavukku", "அம்மாவுக்கு")));
+    }
+
+    #[test]
+    fn a_finished_word_is_not_completed_to_a_rarer_one() {
+        let mut h = History::default();
+        for at in 0..500 {
+            h.record_at("amma", "அம்மா", at);
+        }
+        for at in 500..503 {
+            h.record_at("ammavukku", "அம்மாவுக்கு", at);
+        }
+        assert_eq!(h.complete("amma"), None, "amma is the word meant");
+        assert_eq!(
+            h.complete("ammav"),
+            Some(("ammavukku", "அம்மாவுக்கு")),
+            "past it, the longer one is"
+        );
     }
 
     #[test]
@@ -244,6 +287,7 @@ mod tests {
             h.words.insert((format!("k{i}"), format!("அ{i}")), used);
         }
         h.record_at("kadal", "கடல்", 99);
+        h.record_at("kadal", "கடல்", 100);
         assert_eq!(h.len(), MAX_WORDS);
         assert!(!h.words.contains_key(&("k7".to_string(), "அ7".to_string())));
         assert_eq!(h.complete("kad"), Some(("kadal", "கடல்")));

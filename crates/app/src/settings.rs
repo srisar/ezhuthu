@@ -33,10 +33,9 @@ use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificL
 use windows::Win32::UI::Controls::{
     BST_CHECKED, BST_UNCHECKED, CheckDlgButton, EM_SETCUEBANNER, ICC_LINK_CLASS,
     ICC_LISTVIEW_CLASSES, ICC_TAB_CLASSES, INITCOMMONCONTROLSEX, InitCommonControlsEx,
-    IsDlgButtonChecked, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_PARAM, LVIF_TEXT, LVIS_SELECTED,
-    LVITEMW, LVM_DELETEALLITEMS, LVM_ENSUREVISIBLE, LVM_GETITEMW, LVM_GETNEXTITEM,
-    LVM_INSERTCOLUMNW, LVM_INSERTITEMW, LVM_SETEXTENDEDLISTVIEWSTYLE, LVM_SETITEMCOUNT,
-    LVM_SETITEMSTATE, LVM_SETITEMTEXTW, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN,
+    IsDlgButtonChecked, LVCF_TEXT, LVCF_WIDTH, LVCOLUMNW, LVIF_TEXT, LVIS_SELECTED, LVITEMW,
+    LVM_ENSUREVISIBLE, LVM_GETNEXTITEM, LVM_INSERTCOLUMNW, LVM_SETEXTENDEDLISTVIEWSTYLE,
+    LVM_SETITEMCOUNT, LVM_SETITEMSTATE, LVN_GETDISPINFOW, LVN_ITEMCHANGED, LVN_KEYDOWN,
     LVNI_SELECTED, LVS_EX_DOUBLEBUFFER, LVS_EX_FULLROWSELECT, LVS_NOSORTHEADER, LVS_OWNERDATA,
     LVS_REPORT, LVS_SHOWSELALWAYS, NM_CLICK, NM_RETURN, NMHDR, NMLINK, NMLVDISPINFOW, NMLVKEYDOWN,
     TCIF_TEXT, TCITEMW, TCM_GETCURSEL, TCM_INSERTITEMW, TCN_SELCHANGE, WC_LINK, WC_LISTVIEW,
@@ -54,16 +53,16 @@ use windows::Win32::UI::WindowsAndMessaging::{
     BS_AUTOCHECKBOX, BS_AUTORADIOBUTTON, BS_DEFPUSHBUTTON, BS_PUSHBUTTON, CB_ADDSTRING,
     CB_GETCURSEL, CB_RESETCONTENT, CB_SETCURSEL, CBS_AUTOHSCROLL, CBS_DROPDOWN, CBS_DROPDOWNLIST,
     CreateWindowExW, DLGC_WANTALLKEYS, DefWindowProcW, DestroyIcon, DestroyWindow, EN_CHANGE,
-    ES_AUTOHSCROLL, ES_READONLY, GetClientRect, GetDlgCtrlID, GetDlgItem, GetParent,
+    ES_AUTOHSCROLL, ES_READONLY, GetClassNameW, GetClientRect, GetDlgCtrlID, GetDlgItem, GetParent,
     GetWindowTextLengthW, GetWindowTextW, HICON, HMENU, IDC_ARROW, IDCANCEL, IDOK, IDYES,
-    IMAGE_ICON, LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MB_ICONQUESTION,
+    IMAGE_ICON, KillTimer, LR_DEFAULTCOLOR, LoadCursorW, LoadIconW, LoadImageW, MB_ICONQUESTION,
     MB_ICONWARNING, MB_OK, MB_YESNO, MessageBoxW, NONCLIENTMETRICSW, PRF_CLIENT, RegisterClassExW,
     SPI_GETNONCLIENTMETRICS, STM_SETICON, SW_HIDE, SW_SHOW, SW_SHOWNORMAL, SendMessageW,
-    SetForegroundWindow, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE, WM_CHAR,
-    WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETDLGCODE, WM_KEYDOWN, WM_NOTIFY,
-    WM_PRINTCLIENT, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WNDCLASSEXW, WS_CAPTION, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_OVERLAPPED, WS_SYSMENU, WS_TABSTOP, WS_VISIBLE,
-    WS_VSCROLL,
+    SetForegroundWindow, SetTimer, SetWindowTextW, ShowWindow, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_CHAR, WM_CLOSE, WM_COMMAND, WM_CTLCOLORSTATIC, WM_DESTROY, WM_GETDLGCODE, WM_KEYDOWN,
+    WM_NOTIFY, WM_PRINTCLIENT, WM_SETFONT, WM_SYSCHAR, WM_SYSKEYDOWN, WM_TIMER, WNDCLASSEXW,
+    WS_CAPTION, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_CLIENTEDGE, WS_GROUP, WS_OVERLAPPED, WS_SYSMENU,
+    WS_TABSTOP, WS_VISIBLE, WS_VSCROLL,
 };
 use windows::core::{HSTRING, PCWSTR, PWSTR, w};
 
@@ -132,6 +131,10 @@ const ICON_HISTORY: char = '\u{E81C}'; // history
 const ICON_CREDITS: char = '\u{EB51}'; // heart
 /// Suggestions per word offered in the dropdown.
 const BEAM_CHOICES: std::ops::RangeInclusive<usize> = 3..=9;
+/// Suggestions for the "You type" box are asked for this long after the last
+/// change: they run the model on this thread, which also serves the keyboard.
+const SUGGEST_TIMER: usize = 1;
+const SUGGEST_DELAY_MS: u32 = 150;
 /// Shortcut presets and an optional note shown beside each.
 const PRESETS: &[(&str, &str)] = &[
     ("Ctrl+Alt+T", "default"),
@@ -155,6 +158,9 @@ pub struct Values {
     pub autostart: bool,
     /// The learned words as (romanized key, Tamil word), sorted by key.
     pub learned: Vec<(String, String)>,
+    /// On OK: the edits to them (so words learned while the window is open
+    /// aren't lost).
+    pub learned_changes: Vec<learned::Change>,
     /// The typing history, most used first (shown on the History tab).
     pub history: Vec<Entry>,
     /// On OK: the (key, word) pairs removed from the history (so words
@@ -192,8 +198,12 @@ struct Window {
     convert: String,
     /// Controls of each tab, shown or hidden as the tab changes.
     pages: [Vec<HWND>; 5],
-    /// The learned words being edited, sorted by key (applied on OK).
+    /// The learned words being edited, sorted by key, as they were when the
+    /// window opened (the difference is applied on OK), and the indexes
+    /// into the edited list its rows show (those matching the search).
     learned: Vec<(String, String)>,
+    learned_before: Vec<(String, String)>,
+    word_rows: Vec<usize>,
     /// The typing history left, the indexes into it the list shows (those
     /// matching the search), and the words removed (applied on OK).
     history: Vec<Entry>,
@@ -230,6 +240,11 @@ pub fn open(values: Values, actions: Actions) {
         crate::win::error_box(None, &format!("Couldn't open Settings:\n\n{e:#}"));
         on_close();
     }
+}
+
+/// The choice offered for `beam`: config.toml allows more than the dropdown.
+pub fn offered_beam(beam: usize) -> usize {
+    beam.clamp(*BEAM_CHOICES.start(), *BEAM_CHOICES.end())
 }
 
 /// Which preset `hotkey` is, if any (compared as parsed combinations).
@@ -566,7 +581,7 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
             (X, 270, 330, 22),
         )?);
         general.push(help(
-            "After 3 letters, Tab inserts the rest of the word. See the History tab.",
+            "Offers longer words you use often; Tab inserts them. See the History tab.",
             X + CHECK_TEXT,
             292,
         )?);
@@ -691,9 +706,10 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
         )?);
         let (search, count) = search_row(ID_WORD_SEARCH, ID_WORD_COUNT, 96)?;
         words.extend([search, count]);
+        // Virtual (the window supplies each cell): it can hold 50,000 words.
         words.push(list_view(
             ID_WORDS,
-            0,
+            LVS_OWNERDATA,
             (X, 128, RIGHT - X, 240),
             &[("You type", 150), ("Shows first", RIGHT - X - 150 - 24)],
         )?);
@@ -758,7 +774,7 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
         let mut history = Vec::new();
         history.extend(section(ICON_HISTORY, "Typing history", 48)?);
         history.push(muted(
-            "Words you typed in Tamil mode. Completions come from here, most used first.",
+            "Words you typed in Tamil mode. Those used at least twice can be offered.",
             (X, 76, RIGHT - X, 18),
         )?);
         let (search, count) = search_row(ID_HISTORY_SEARCH, ID_HISTORY_COUNT, 96)?;
@@ -941,10 +957,7 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
             SendMessageW(combo, CB_SETCURSEL, Some(WPARAM(selected)), None);
         };
         let beams: Vec<String> = BEAM_CHOICES.map(|n| n.to_string()).collect();
-        let beam_index = values
-            .beam
-            .clamp(*BEAM_CHOICES.start(), *BEAM_CHOICES.end())
-            - BEAM_CHOICES.start();
+        let beam_index = offered_beam(values.beam) - BEAM_CHOICES.start();
         fill_combo(beam, &beams, beam_index);
         let modes: Vec<String> = INSERT_MODES.iter().map(|(_, l)| l.to_string()).collect();
         let mode_index = INSERT_MODES
@@ -976,6 +989,8 @@ fn create(values: Values, actions: Actions) -> windows::core::Result<()> {
                 convert: convert_text,
                 pages: [general, shortcuts, words, history, about],
                 learned: values.learned.clone(),
+                learned_before: values.learned,
+                word_rows: Vec::new(),
                 history: values.history,
                 history_rows: Vec::new(),
                 forget: Vec::new(),
@@ -1059,7 +1074,7 @@ fn read(
     hwnd: HWND,
     custom: String,
     convert: String,
-    learned: Vec<(String, String)>,
+    learned_changes: Vec<learned::Change>,
     forget: Vec<(String, String)>,
 ) -> Result<Values, String> {
     let hotkey = match (0..PRESETS.len()).find(|&i| checked(hwnd, ID_PRESET + i as i32)) {
@@ -1089,7 +1104,8 @@ fn read(
         predict: checked(hwnd, ID_PREDICT),
         theme: THEMES[selection(hwnd, ID_THEME).min(THEMES.len() - 1)].0,
         autostart: checked(hwnd, ID_AUTOSTART),
-        learned,
+        learned: Vec::new(),
+        learned_changes,
         history: Vec::new(),
         forget,
     })
@@ -1138,54 +1154,63 @@ fn learned_words() -> Vec<(String, String)> {
     })
 }
 
-/// Refills the list with the learned words matching the search box; each
-/// row's lParam is its index in the learned list.
+/// Shows the learned words matching the search box (the list asks for each
+/// cell as it draws: see `word_cell`).
 fn refresh_words(hwnd: HWND) {
-    let words = learned_words();
     let filter = text_of(item(hwnd, ID_WORD_SEARCH)).trim().to_lowercase();
-    let list = item(hwnd, ID_WORDS);
-    let mut rows = 0;
-    // SAFETY: the item structs and their strings outlive each message.
-    unsafe {
-        SendMessageW(list, LVM_DELETEALLITEMS, None, None);
-        for (i, (key, word)) in words.iter().enumerate() {
-            if !filter.is_empty() && !key.contains(&filter) && !word.contains(filter.as_str()) {
-                continue;
-            }
-            let mut key_text = wide(key);
-            let row = LVITEMW {
-                mask: LVIF_TEXT | LVIF_PARAM,
-                iItem: rows,
-                pszText: PWSTR(key_text.as_mut_ptr()),
-                lParam: LPARAM(i as isize),
-                ..Default::default()
-            };
-            let at = SendMessageW(
-                list,
-                LVM_INSERTITEMW,
-                None,
-                Some(LPARAM(&row as *const _ as isize)),
-            )
-            .0;
-            let mut word_text = wide(word);
-            let cell = LVITEMW {
-                iSubItem: 1,
-                pszText: PWSTR(word_text.as_mut_ptr()),
-                ..Default::default()
-            };
-            SendMessageW(
-                list,
-                LVM_SETITEMTEXTW,
-                Some(WPARAM(at as usize)),
-                Some(LPARAM(&cell as *const _ as isize)),
-            );
-            rows += 1;
-        }
-    }
+    let (rows, total) = WINDOW
+        .with(|w| {
+            let mut w = w.borrow_mut();
+            let w = w.as_mut()?;
+            w.word_rows = (w.learned.iter().enumerate())
+                .filter(|(_, (key, word))| {
+                    filter.is_empty() || key.contains(&filter) || word.contains(&filter)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            Some((w.word_rows.len(), w.learned.len()))
+        })
+        .unwrap_or_default();
+    set_rows(item(hwnd, ID_WORDS), rows);
     fill_text(
         item(hwnd, ID_WORD_COUNT),
-        &count_text(!filter.is_empty(), rows as usize, words.len()),
+        &count_text(!filter.is_empty(), rows, total),
     );
+}
+
+/// Gives a virtual list `rows` rows, none selected, and redraws it.
+fn set_rows(list: HWND, rows: usize) {
+    select_row(list, None);
+    // SAFETY: resizing and redrawing our own list.
+    unsafe {
+        SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(rows)), None);
+        let _ = InvalidateRect(Some(list), None, true);
+    }
+}
+
+/// The Words list asks for a cell's text.
+fn word_cell(info: &mut NMLVDISPINFOW) {
+    give_cell(info, |w, row, column| {
+        let (key, word) = w.learned.get(*w.word_rows.get(row)?)?;
+        Some(if column == 0 { key } else { word }.clone())
+    });
+}
+
+/// Copies the text of the cell a virtual list asks for, from
+/// `text(window, row, column)`, into the list's buffer.
+fn give_cell(info: &mut NMLVDISPINFOW, text: impl Fn(&Window, usize, i32) -> Option<String>) {
+    let cell = &mut info.item;
+    if (cell.mask & LVIF_TEXT).0 == 0 || cell.pszText.is_null() || cell.cchTextMax <= 0 {
+        return;
+    }
+    let text = WINDOW.with(|w| text(w.borrow().as_ref()?, cell.iItem as usize, cell.iSubItem));
+    let units: Vec<u16> = (text.unwrap_or_default().encode_utf16())
+        .take(cell.cchTextMax as usize - 1)
+        .chain(std::iter::once(0))
+        .collect();
+    // SAFETY: the list's buffer holds cchTextMax units; at most that many
+    // (with the NUL) are written.
+    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), cell.pszText.0, units.len()) };
 }
 
 /// "3 words", or with a search "1 of 3".
@@ -1253,58 +1278,21 @@ fn select_row(list: HWND, row: Option<usize>) {
 
 /// Indexes (into the learned list) of the selected rows.
 fn selected_words(hwnd: HWND) -> Vec<usize> {
-    let list = item(hwnd, ID_WORDS);
-    selected_rows(list)
-        .into_iter()
-        .map(|at| {
-            let mut row = LVITEMW {
-                mask: LVIF_PARAM,
-                iItem: at as i32,
-                ..Default::default()
-            };
-            // SAFETY: reading our own list's row; the struct outlives the message.
-            unsafe {
-                SendMessageW(
-                    list,
-                    LVM_GETITEMW,
-                    None,
-                    Some(LPARAM(&mut row as *mut _ as isize)),
-                );
-            }
-            row.lParam.0 as usize
-        })
-        .collect()
+    let rows = selected_rows(item(hwnd, ID_WORDS));
+    WINDOW.with(|w| {
+        let w = w.borrow();
+        let shown = w.as_ref().map_or(&[][..], |w| &w.word_rows);
+        rows.iter().filter_map(|&r| shown.get(r).copied()).collect()
+    })
 }
 
 /// Selects (only) the row showing learned word `index`, if it is shown.
 fn select_word(hwnd: HWND, index: usize) {
-    let list = item(hwnd, ID_WORDS);
-    select_row(list, None);
-    // SAFETY: reading our own list's rows.
-    unsafe {
-        let mut at: isize = -1;
-        loop {
-            at = SendMessageW(list, LVM_GETNEXTITEM, Some(WPARAM(at as usize)), None).0;
-            if at < 0 {
-                return;
-            }
-            let mut row = LVITEMW {
-                mask: LVIF_PARAM,
-                iItem: at as i32,
-                ..Default::default()
-            };
-            SendMessageW(
-                list,
-                LVM_GETITEMW,
-                None,
-                Some(LPARAM(&mut row as *mut _ as isize)),
-            );
-            if row.lParam.0 as usize == index {
-                select_row(list, Some(at as usize));
-                return;
-            }
-        }
-    }
+    let row = WINDOW.with(|w| {
+        let w = w.borrow();
+        w.as_ref()?.word_rows.iter().position(|&i| i == index)
+    });
+    select_row(item(hwnd, ID_WORDS), row);
 }
 
 /// Fills the Tamil dropdown with the model's suggestions for `key`, showing
@@ -1351,22 +1339,52 @@ fn on_word_selected(hwnd: HWND) {
         return;
     };
     fill_text(item(hwnd, ID_WORD_KEY), &key);
-    fill_suggestions(hwnd, &key, Some(&word));
+    suggest_soon(hwnd, Some(&word));
+}
+
+/// Shows `current` (or nothing) in the Tamil box now, and the suggestions
+/// for the "You type" box once it stops changing.
+fn suggest_soon(hwnd: HWND, current: Option<&str>) {
+    let combo = item(hwnd, ID_WORD_TAMIL);
+    // SAFETY: emptying our own combo box and (re)starting our own timer.
+    unsafe {
+        SendMessageW(combo, CB_RESETCONTENT, None, None);
+        SetTimer(Some(hwnd), SUGGEST_TIMER, SUGGEST_DELAY_MS, None);
+    }
+    fill_text(combo, current.unwrap_or(""));
+}
+
+/// Fills in the suggestions now, if they are still to come.
+fn suggest_now(hwnd: HWND) {
+    // SAFETY: stopping our own timer; fails if it isn't running.
+    if unsafe { KillTimer(Some(hwnd), SUGGEST_TIMER) }.is_err() {
+        return;
+    }
+    let key = typed_key(hwnd);
+    // A word typed or pasted meanwhile stays.
+    let current = text_of(item(hwnd, ID_WORD_TAMIL));
+    fill_suggestions(hwnd, &key, Some(current.as_str()).filter(|w| !w.is_empty()));
+}
+
+/// The "You type" box's letters.
+fn typed_key(hwnd: HWND) -> String {
+    text_of(item(hwnd, ID_WORD_KEY)).trim().to_ascii_lowercase()
 }
 
 /// The "You type" box changed: offer suggestions for it.
 fn on_word_key_changed(hwnd: HWND) {
-    let key = text_of(item(hwnd, ID_WORD_KEY)).trim().to_ascii_lowercase();
+    let key = typed_key(hwnd);
     let known = learned_words()
         .into_iter()
         .find(|(k, _)| *k == key)
         .map(|(_, w)| w);
-    fill_suggestions(hwnd, &key, known.as_deref());
+    suggest_soon(hwnd, known.as_deref());
 }
 
 /// "Save word": adds the word, or changes its Tamil spelling.
 fn on_word_save(hwnd: HWND) {
-    let key = text_of(item(hwnd, ID_WORD_KEY)).trim().to_ascii_lowercase();
+    suggest_now(hwnd);
+    let key = typed_key(hwnd);
     let word = text_of(item(hwnd, ID_WORD_TAMIL)).trim().to_string();
     if !learned::valid(&key, &word) {
         warn(
@@ -1465,30 +1483,18 @@ fn refresh_history(hwnd: HWND) {
             Some((w.history_rows.len(), w.history.len()))
         })
         .unwrap_or_default();
-    let list = item(hwnd, ID_HISTORY);
-    select_row(list, None);
-    // SAFETY: resizing and redrawing our own list.
-    unsafe {
-        SendMessageW(list, LVM_SETITEMCOUNT, Some(WPARAM(rows)), None);
-        let _ = InvalidateRect(Some(list), None, true);
-    }
+    set_rows(item(hwnd, ID_HISTORY), rows);
     fill_text(
         item(hwnd, ID_HISTORY_COUNT),
         &count_text(!filter.is_empty(), rows, total),
     );
 }
 
-/// The list asks for a cell's text: copies it into the list's buffer.
+/// The History list asks for a cell's text.
 fn history_cell(info: &mut NMLVDISPINFOW) {
-    let cell = &mut info.item;
-    if (cell.mask & LVIF_TEXT).0 == 0 || cell.pszText.is_null() || cell.cchTextMax <= 0 {
-        return;
-    }
-    let text = WINDOW.with(|w| {
-        let w = w.borrow();
-        let w = w.as_ref()?;
-        let entry = w.history.get(*w.history_rows.get(cell.iItem as usize)?)?;
-        Some(match cell.iSubItem {
+    give_cell(info, |w, row, column| {
+        let entry = w.history.get(*w.history_rows.get(row)?)?;
+        Some(match column {
             0 => entry.key.clone(),
             1 => entry.word.clone(),
             2 => entry.count.to_string(),
@@ -1498,13 +1504,6 @@ fn history_cell(info: &mut NMLVDISPINFOW) {
             },
         })
     });
-    let units: Vec<u16> = (text.unwrap_or_default().encode_utf16())
-        .take(cell.cchTextMax as usize - 1)
-        .chain(std::iter::once(0))
-        .collect();
-    // SAFETY: the list's buffer holds cchTextMax units; at most that many
-    // (with the NUL) are written.
-    unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), cell.pszText.0, units.len()) };
 }
 
 /// The local calendar day of Unix time `secs`.
@@ -1642,7 +1641,7 @@ fn on_ok(hwnd: HWND) {
         Some((
             w.hotkey.clone(),
             w.convert.clone(),
-            w.learned.clone(),
+            learned::changes(&w.learned_before, &w.learned),
             w.forget.clone(),
             w.apply,
         ))
@@ -1717,6 +1716,14 @@ fn show_page(index: usize) {
     }
 }
 
+/// Whether a control is a SysLink.
+fn is_link(ctl: HWND) -> bool {
+    let mut name = [0u16; 16];
+    // SAFETY: writes at most the buffer's length.
+    let n = unsafe { GetClassNameW(ctl, &mut name) }.max(0) as usize;
+    String::from_utf16_lossy(&name[..n]).eq_ignore_ascii_case("SysLink")
+}
+
 /// Opens a credits link in the default browser (only our own https links).
 fn open_link(link: &NMLINK) {
     let len = link.item.szUrl.iter().position(|&c| c == 0).unwrap_or(0);
@@ -1783,6 +1790,10 @@ unsafe extern "system" fn window_proc(
             }
             LRESULT(0)
         }
+        WM_TIMER if wparam.0 == SUGGEST_TIMER => {
+            suggest_now(hwnd);
+            LRESULT(0)
+        }
         WM_NOTIFY => {
             // SAFETY: for WM_NOTIFY, lparam points to an NMHDR (an NMLINK for
             // SysLink clicks).
@@ -1791,6 +1802,9 @@ unsafe extern "system" fn window_proc(
                 // SAFETY: asking our own tab control for its selection.
                 let index = unsafe { SendMessageW(hdr.hwndFrom, TCM_GETCURSEL, None, None).0 };
                 show_page(index.max(0) as usize);
+            } else if hdr.idFrom == ID_WORDS as usize && hdr.code == LVN_GETDISPINFOW {
+                // SAFETY: LVN_GETDISPINFOW comes with an NMLVDISPINFOW.
+                word_cell(unsafe { &mut *(lparam.0 as *mut NMLVDISPINFOW) });
             } else if hdr.idFrom == ID_WORDS as usize && hdr.code == LVN_ITEMCHANGED {
                 on_word_selected(hwnd);
             } else if hdr.idFrom == ID_WORDS as usize && hdr.code == LVN_KEYDOWN {
@@ -1808,8 +1822,9 @@ unsafe extern "system" fn window_proc(
                 if key.wVKey == VK_DELETE.0 {
                     on_history_remove(hwnd);
                 }
-            } else if hdr.code == NM_CLICK || hdr.code == NM_RETURN {
-                // SAFETY: only our SysLink controls send these to this window.
+            } else if (hdr.code == NM_CLICK || hdr.code == NM_RETURN) && is_link(hdr.hwndFrom) {
+                // SAFETY: a SysLink sends these with an NMLINK (lists and tabs
+                // send the same codes with smaller structs).
                 open_link(unsafe { &*(lparam.0 as *const NMLINK) });
             }
             LRESULT(0)
@@ -1936,8 +1951,7 @@ fn record(key_box: HWND, vk: u32) {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, IsDialogMessageW, KillTimer, MSG, PostQuitMessage, SetTimer,
-        TranslateMessage,
+        DispatchMessageW, GetMessageW, IsDialogMessageW, MSG, PostQuitMessage, TranslateMessage,
     };
 
     /// The Words tab, driven through its controls: selecting a row fills
@@ -1976,6 +1990,7 @@ mod tests {
             ],
             history: Vec::new(),
             forget: Vec::new(),
+            learned_changes: Vec::new(),
         };
         open(
             values,
@@ -2000,10 +2015,20 @@ mod tests {
         // Typing a new word offers its suggestions; save adds it in order.
         // SAFETY: setting our own control's text (sends EN_CHANGE).
         let _ = unsafe { SetWindowTextW(item(h, ID_WORD_KEY), w!("Nanri")) };
+        assert_eq!(text(ID_WORD_TAMIL), "", "not the last word's spelling");
+        suggest_now(h);
         assert_eq!(text(ID_WORD_TAMIL), "நன்றி");
         on_word_save(h);
         assert_eq!(learned_words()[2], pair("nanri", "நன்றி"));
         assert_eq!(text(ID_WORD_COUNT), "4 words");
+
+        // Saving before the suggestions came in takes the first one.
+        // SAFETY: as above.
+        let _ = unsafe { SetWindowTextW(item(h, ID_WORD_KEY), w!("kaathal")) };
+        on_word_save(h);
+        assert_eq!(learned_words()[1], pair("kaathal", "கடல்"));
+        on_word_remove(h);
+        select_word(h, 2);
 
         // The saved word is selected; Remove removes it.
         assert_eq!(selected_words(h), [2]);
@@ -2022,12 +2047,9 @@ mod tests {
         on_ok(h);
         let applied = APPLIED.with(|a| a.borrow_mut().take()).expect("applied");
         assert_eq!(
-            applied.learned,
-            [
-                pair("amma", "அம்மா"),
-                pair("kadal", "காதல்"),
-                pair("thamil", "தமில்")
-            ]
+            applied.learned_changes,
+            [("kadal".to_string(), Some("காதல்".to_string()))],
+            "only the edit: nanri was added and removed again"
         );
         assert!(hwnd().is_none(), "OK closes the window");
     }
@@ -2087,6 +2109,7 @@ mod tests {
                 entry("nandri", "நன்றி", 1, 10),
             ],
             forget: Vec::new(),
+            learned_changes: Vec::new(),
         };
         open(
             values,
@@ -2268,6 +2291,7 @@ mod tests {
                 entry("kaalai", "காலை", 3, days_ago(41)),
             ],
             forget: Vec::new(),
+            learned_changes: Vec::new(),
         };
         fn suggest(_: &str) -> Vec<String> {
             vec!["கடல்".into(), "காதல்".into()]
